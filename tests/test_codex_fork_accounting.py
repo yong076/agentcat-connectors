@@ -202,6 +202,33 @@ class CodexForkAccountingTests(HomeDiscoveryTestCase):
         self.assertIsNone(self._file_cursor(FORK)["inheritedTokens"])
         self.assertEqual(agentcat.codex_sqlite_snapshot()["tokens"]["all"], INHERITED_TOKENS)
 
+    def test_first_total_after_a_per_turn_only_record_is_not_booked_as_usage(self) -> None:
+        first, second = _usage(2000, 0, 500), _usage(300, 0, 100)
+        total = _plus(_plus(INHERITED_TOTAL, first), second)
+        for thread_id, record in ((FORK, self._token_count(second, total)), (OTHER_FORK, self._token_count(None, total))):
+            self._append(thread_id, *self._fork_header(thread_id), self._token_count(first, None), record)
+
+        snapshot = agentcat.codex_sessions_snapshot()
+
+        # Per-turn counts are booked as they are; a total that arrives with none
+        # cannot be split, so nothing of it is booked. Never the parent's history.
+        self.assertEqual(snapshot["tokens"]["all"], (2500 + 400) + 2500)
+        self.assertEqual(self._file_cursor(FORK)["inheritedTokens"], INHERITED_TOKENS + 2500)
+        self.assertEqual(self._file_cursor(OTHER_FORK)["inheritedTokens"], INHERITED_TOKENS + 2900)
+
+    def test_fork_with_a_zero_counter_counts_its_first_total_only_turn(self) -> None:
+        self._append(
+            FORK,
+            *self._fork_header(),
+            self._token_count(None, _usage(0, 0, 0)),
+            self._token_count(None, _usage(1000, 0, 200)),
+        )
+        self._threads({PARENT: INHERITED_TOKENS, FORK: 1200})
+
+        self.assertEqual(agentcat.codex_sessions_snapshot()["tokens"]["all"], 1200)
+        self.assertEqual(self._file_cursor(FORK)["inheritedTokens"], 0)
+        self.assertEqual(agentcat.codex_sqlite_snapshot()["tokens"]["all"], INHERITED_TOKENS + 1200)
+
     def test_fork_whose_first_record_is_a_real_turn_stays_deduplicated(self) -> None:
         turn = _usage(50000, 40000, 300)
         total = _plus(INHERITED_TOTAL, turn)
