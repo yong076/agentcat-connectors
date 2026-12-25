@@ -164,6 +164,44 @@ class CodexForkAccountingTests(HomeDiscoveryTestCase):
         self.assertEqual(snapshot["tokens"]["all"], 700)
         self.assertEqual(self._file_cursor(FORK)["inheritedTokens"], INHERITED_TOKENS)
 
+    def test_growth_after_a_restart_is_measured_from_the_stored_baseline(self) -> None:
+        self._append(FORK, *self._fork_header(), self._token_count(RESTATED_LAST, INHERITED_TOTAL))
+        agentcat.codex_sessions_snapshot()
+        agentcat.save_codex_sessions_cursor(agentcat.load_codex_sessions_cursor())
+        agentcat._CODEX_CURSOR_CACHE = None
+
+        # Nothing restates the inherited total this time. Without the stored
+        # baseline this total-only record would be read as inherited itself.
+        self._append(FORK, self._token_count(None, _plus(INHERITED_TOTAL, _usage(600, 0, 100))))
+
+        self.assertEqual(agentcat.codex_sessions_snapshot()["tokens"]["all"], 700)
+        self.assertEqual(self._file_cursor(FORK)["inheritedTokens"], INHERITED_TOKENS)
+
+    def test_only_a_stated_zero_marks_the_total_as_inherited(self) -> None:
+        # An empty or unrecognised per-turn block states nothing: the first
+        # total of an ordinary session is still its first turn.
+        for thread_id, block in ((PARENT, {}), (OTHER_FORK, {"tokens": 0})):
+            self._append(
+                thread_id,
+                self._meta(thread_id),
+                self._token_count(block, _usage(1000, 0, 200)),
+            )
+
+        self.assertEqual(agentcat.codex_sessions_snapshot()["tokens"]["all"], 2400)
+
+    def test_record_without_a_cumulative_total_leaves_the_fork_undecided(self) -> None:
+        turn = _usage(2000, 0, 500)
+        self._append(FORK, *self._fork_header(), self._token_count(turn, None))
+        self._threads({PARENT: INHERITED_TOKENS, FORK: INHERITED_TOKENS + 2500})
+
+        snapshot = agentcat.codex_sessions_snapshot()
+
+        # The turn is counted from its own block; what the fork inherited is not
+        # known yet, so the thread table leaves the fork's row out.
+        self.assertEqual(snapshot["tokens"]["all"], 2500)
+        self.assertIsNone(self._file_cursor(FORK)["inheritedTokens"])
+        self.assertEqual(agentcat.codex_sqlite_snapshot()["tokens"]["all"], INHERITED_TOKENS)
+
     def test_fork_whose_first_record_is_a_real_turn_stays_deduplicated(self) -> None:
         turn = _usage(50000, 40000, 300)
         total = _plus(INHERITED_TOTAL, turn)
@@ -231,7 +269,9 @@ class CodexForkAccountingTests(HomeDiscoveryTestCase):
 
         self.assertEqual(agentcat.codex_sessions_snapshot()["tokens"]["all"], 265)
 
-    def test_stale_cursor_with_the_doubled_total_is_rebuilt(self) -> None:
+    def _stored_cursor_with_doubled_day(self, version: int) -> str:
+        """A cursor a scan really wrote (files at EOF, rebuild clock, home
+        configuration), then changed only in its version and its day total."""
         turn = _usage(120000, 100000, 500)
         self._append(
             FORK,
@@ -240,16 +280,26 @@ class CodexForkAccountingTests(HomeDiscoveryTestCase):
             self._token_count(turn, _plus(INHERITED_TOTAL, turn)),
         )
         day = agentcat.day_key_for_timestamp(self.now)
-        agentcat.AGENTCAT_HOME.mkdir(parents=True, exist_ok=True)
-        agentcat.CODEX_SESSIONS_CURSOR_FILE.write_text(
-            json.dumps({"version": 4, "files": {}, "daily": {day: INHERITED_TOKENS + 120500}, "turns": 2})
-        )
+        self.assertEqual(agentcat.codex_sessions_snapshot()["dailyTokens"], {day: 120500})
+        agentcat.save_codex_sessions_cursor(agentcat.load_codex_sessions_cursor())
+        stored = json.loads(agentcat.CODEX_SESSIONS_CURSOR_FILE.read_text())
+        stored["version"] = version
+        stored["daily"] = {day: INHERITED_TOKENS + 120500}
+        agentcat.CODEX_SESSIONS_CURSOR_FILE.write_text(json.dumps(stored))
         agentcat._CODEX_CURSOR_CACHE = None
+        return day
 
-        snapshot = agentcat.codex_sessions_snapshot()
+    def test_cursor_from_the_previous_version_is_rebuilt(self) -> None:
+        day = self._stored_cursor_with_doubled_day(agentcat.CODEX_SESSIONS_CURSOR_VERSION - 1)
 
         self.assertEqual(agentcat.CODEX_SESSIONS_CURSOR_VERSION, 5)
-        self.assertEqual(snapshot["dailyTokens"], {day: 120500})
+        self.assertEqual(agentcat.codex_sessions_snapshot()["dailyTokens"], {day: 120500})
+
+    def test_same_version_cursor_is_not_rebuilt(self) -> None:
+        # Control for the test above: nothing but the version triggers the rebuild.
+        day = self._stored_cursor_with_doubled_day(agentcat.CODEX_SESSIONS_CURSOR_VERSION)
+
+        self.assertEqual(agentcat.codex_sessions_snapshot()["dailyTokens"], {day: INHERITED_TOKENS + 120500})
 
     # -- state.sqlite thread totals --------------------------------------
 
@@ -307,6 +357,19 @@ class CodexForkAccountingTests(HomeDiscoveryTestCase):
         agentcat.codex_sessions_snapshot()
 
         self.assertEqual(agentcat.codex_sqlite_snapshot()["tokens"]["all"], INHERITED_TOKENS + 2500)
+
+    def test_rebuild_keeps_the_inherited_total_of_a_fork_no_longer_scanned(self) -> None:
+        self._reported_day()
+        agentcat.codex_sessions_snapshot()
+        expected = INHERITED_TOKENS + 14579307 + 979307
+        self.assertEqual(agentcat.codex_sqlite_snapshot()["tokens"]["all"], expected)
+
+        # The fork's rollout is gone; its row in the thread table is not.
+        self._rollout(FORK).unlink()
+        agentcat.codex_sessions_snapshot(force_rebuild=True)
+
+        self.assertEqual(agentcat.load_codex_sessions_cursor()["forkBaselines"][FORK], INHERITED_TOKENS)
+        self.assertEqual(agentcat.codex_sqlite_snapshot()["tokens"]["all"], expected)
 
     def test_project_daily_books_only_what_the_forks_spent(self) -> None:
         self._threads({PARENT: INHERITED_TOKENS})

@@ -250,6 +250,8 @@ CODEX_SESSIONS_CURSOR_FILE = AGENTCAT_HOME / "codex-sessions-cursor.json"
 # 5: a forked rollout's inherited cumulative total seeds its baseline instead of
 # being booked as new usage; forces a one-time rebuild.
 CODEX_SESSIONS_CURSOR_VERSION = 5
+# Inherited totals kept across cursor rebuilds: one small number per forked thread.
+CODEX_FORK_BASELINES_MAX = 8192
 # Claude Code stores its config under $CLAUDE_CONFIG_DIR when set (dotfiles-managed
 # / multi-account setups), otherwise ~/.claude. Honor it so those users' journals
 # and credentials are found instead of silently reading zero.
@@ -10094,6 +10096,9 @@ def codex_session_token_class_amounts(info: Dict[str, Any]) -> Optional[Dict[str
     return _codex_raw_delta_to_class_amounts(_codex_usage_raw_totals(info.get("last_token_usage")))
 
 
+_CODEX_USAGE_COUNT_KEYS = ("input_tokens", "cached_input_tokens", "cache_read_input_tokens", "output_tokens")
+
+
 def _codex_inherited_totals(
     last_usage: Any,
     last_delta: Optional[Dict[str, int]],
@@ -10109,9 +10114,14 @@ def _codex_inherited_totals(
     """
     if last_delta is None:
         # A zeroed last_token_usage says the event itself spent nothing. With no
-        # per-turn block at all, only a fork marks the total as inherited:
+        # per-turn counts at all, only a fork marks the total as inherited:
         # legacy total-only logs start their counter at the first real turn.
-        if isinstance(last_usage, dict) or forked:
+        # "Zeroed" means the block states counts; an empty or unrecognised
+        # block states nothing and is treated as absent.
+        zeroed = isinstance(last_usage, dict) and any(
+            nonnegative_int(last_usage.get(key)) is not None for key in _CODEX_USAGE_COUNT_KEYS
+        )
+        if zeroed or forked:
             return dict(current_total)
         return None
     if forked and _codex_totals_at_least(current_total, last_delta):
@@ -10563,7 +10573,17 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
         # Reserve the window before expensive I/O, preserving the old totals
         # on disk in case the process stops during reconciliation.
         save_codex_sessions_cursor(cursor)
+        # What a fork inherited never changes, and the thread table can still
+        # list a fork whose rollout is no longer scanned (deleted, or beyond
+        # the file cap). Without its inherited total that row would count the
+        # parent's history again.
+        known_forks = {
+            thread_id: tokens
+            for thread_id, tokens in list((cursor.get("forkBaselines") or {}).items())[-CODEX_FORK_BASELINES_MAX:]
+            if tokens is not None
+        }
         cursor = _empty_codex_cursor()
+        cursor["forkBaselines"] = known_forks
         cursor["homeAccounts"] = previous_accounts
         cursor["lastRebuildAt"] = last_rebuild
         cursor["usagePaths"] = selected
@@ -10678,6 +10698,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
                             parse_drift += 1
                         continue
                     had_total_baseline = raw_totals_baseline is not None
+                    has_cumulative_total = _codex_usage_raw_totals(info.get("total_token_usage")) is not None
                     (
                         raw_delta,
                         counted_raw_totals,
@@ -10691,9 +10712,11 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
                         saw_divergent_totals,
                         forked,
                     )
-                    if forked and inherited_tokens is None and not had_total_baseline and raw_totals_baseline is not None:
+                    if forked and inherited_tokens is None and not had_total_baseline and has_cumulative_total:
                         # Known from the first cumulative total on: zero for a fork
-                        # whose counter started fresh (subagent forks).
+                        # whose counter started fresh (subagent forks). A record
+                        # without a cumulative total decides nothing: the fork
+                        # stays unknown and the thread table leaves it out.
                         inherited_tokens = (
                             int(inherited_totals["input"]) + int(inherited_totals["output"])
                             if inherited_totals else 0
@@ -10760,7 +10783,11 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
             file_cursors[identity]["forked"] = True
             file_cursors[identity]["inheritedTokens"] = inherited_tokens
             if identity.startswith("session:"):
-                fork_baselines[identity[len("session:"):]] = inherited_tokens
+                thread_id = identity[len("session:"):]
+                # A scan that has not reached a cumulative total yet must not
+                # forget an inherited total an earlier scan established.
+                if inherited_tokens is not None or thread_id not in fork_baselines:
+                    fork_baselines[thread_id] = inherited_tokens
 
         if new_offset == size:
             cached = identity_cache[str(path)]
