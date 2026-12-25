@@ -284,6 +284,14 @@ class HomeSignatureTests(unittest.TestCase):
         self.assertEqual({str(row["path"]): row["launchers"] for row in rows},
                          {str(self.root / "work"): ["codex-work"]})
 
+    def test_exec_env_alias_is_read_as_a_launcher(self):
+        (self.root / ".zshrc").write_text(
+            "alias work='exec env CODEX_HOME=\"$HOME/work\" codex'\n"
+            "alias argument='exec codex CODEX_HOME=/tmp/not-an-assignment'\n")
+        rows = signatures.collect_candidates(self.root, (), (), {})
+        self.assertEqual({str(row["path"]): row["launchers"] for row in rows},
+                         {str(self.root / "work"): ["work"]})
+
     def test_launcher_semicolon_and_unknown_home_variable(self):
         directory = self.root / "bin"
         directory.mkdir()
