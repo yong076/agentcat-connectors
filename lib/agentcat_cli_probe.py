@@ -870,6 +870,23 @@ def fetch_grok_billing(module: Any, token: str) -> Dict[str, Any]:
 COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
 
 
+COPILOT_METERED_IDS = ("copilot:ai_credits", "copilot:premium_interactions")
+
+
+def copilot_headline(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The one Copilot counter a seat is summarized by.
+
+    The metered allowance leads when the seat reports one. A seat that reports
+    only chat and completions is summarized by whichever is closest to running
+    out, so it never shows as having no quota at all.
+    """
+    for quota_id in COPILOT_METERED_IDS:
+        for row in rows:
+            if row.get("id") == quota_id:
+                return row
+    return max(rows, key=lambda row: row.get("usedPercent") or 0.0, default=None)
+
+
 def parse_copilot_user(payload: Any) -> Dict[str, Any]:
     """copilot_internal/user: premium requests and chat as monthly windows."""
     if not isinstance(payload, dict):
@@ -893,9 +910,12 @@ def parse_copilot_user(payload: Any) -> Dict[str, Any]:
         windows.append({
             "id": f"copilot:{key}", "label": label, "windowDurationMins": None,
             "usedPercent": used, "remainingPercent": 100.0 - used, "resetsAt": reset,
-            "model": None, "primary": key == "ai_credits" or (key == "premium_interactions" and "ai_credits" not in snapshots),
+            "model": None, "primary": False,
             "remainingCount": remaining, "entitlement": entitlement,
         })
+    headline = copilot_headline(windows)
+    if headline is not None:
+        headline["primary"] = True
     return {
         "windows": windows,
         "subscribed": bool(windows) or (sku not in ("", "no_access")),

@@ -183,11 +183,71 @@ class CopilotQuotaTests(WP30TestCase):
         self.assertEqual(premium["remaining"], 450.0)
         self.assertEqual(premium["limit"], 500.0)
         self.assertEqual(chat["remainingPercent"], 50.0)
+        self.assertIs(premium["primary"], True)
+        self.assertIs(chat["primary"], False)
         self.assertEqual(premium["window"], "month")
         self.assertEqual(
             premium["resetAt"],
             int(agentcat.dt.datetime(2027, 1, 1, tzinfo=agentcat.dt.timezone.utc).timestamp()),
         )
+
+    def test_seat_without_premium_requests_gets_the_tightest_quota_as_headline(self):
+        limits = agentcat.copilot_limits_from_user_response({"quota_snapshots": {
+            "chat": {"entitlement": 50, "remaining": 0},
+            "completions": {"entitlement": 2000, "remaining": 2000},
+        }})
+
+        self.assertEqual(limits["status"], "auto")
+        self.assertEqual([(q["id"], q["primary"]) for q in limits["quotas"]],
+                         [("copilot:chat", True), ("copilot:completions", False)])
+        self.assertEqual(limits["quotas"][0]["usedPercent"], 100.0)
+
+    def test_unlimited_counters_are_not_reported_as_quotas(self):
+        limits = agentcat.copilot_limits_from_user_response({"quota_snapshots": {
+            "premium_interactions": {"entitlement": 300, "remaining": 120},
+            "chat": {"entitlement": 1, "remaining": 1, "percent_remaining": 100, "unlimited": True},
+            "completions": {"entitlement": 1, "remaining": 1, "percent_remaining": 100, "unlimited": True},
+        }})
+
+        self.assertEqual([(q["id"], q["primary"]) for q in limits["quotas"]],
+                         [("copilot:premium_interactions", True)])
+
+    def test_credit_counter_keeps_its_unit_and_leads(self):
+        limits = agentcat.copilot_limits_from_user_response({"quota_snapshots": {
+            "ai_credits": {"entitlement": 1500, "remaining": 1200},
+            "premium_interactions": {"entitlement": 300, "remaining": 0},
+        }})
+
+        self.assertEqual([(q["id"], q["unit"], q["primary"]) for q in limits["quotas"]], [
+            ("copilot:ai_credits", "credits", True),
+            ("copilot:premium_interactions", "requests", False),
+        ])
+
+    def test_provider_and_account_readers_agree_on_the_headline(self):
+        import sys
+        sys.path.insert(0, str(REPO_ROOT / "lib"))
+        import agentcat_cli_probe as cli_probe
+
+        payloads = [
+            {"premium_interactions": {"entitlement": 300, "remaining": 120},
+             "chat": {"entitlement": 0, "remaining": 0, "unlimited": True}},
+            {"chat": {"entitlement": 50, "remaining": 0},
+             "completions": {"entitlement": 2000, "remaining": 2000}},
+            {"chat": {"entitlement": 50, "remaining": 50},
+             "completions": {"entitlement": 2000, "remaining": 500}},
+            {"ai_credits": {"entitlement": 0, "remaining": 0},
+             "premium_interactions": {"entitlement": 300, "remaining": 120}},
+            {"ai_credits": {"entitlement": 1500, "remaining": 1200},
+             "premium_interactions": {"entitlement": 300, "remaining": 0}},
+        ]
+        for snapshots in payloads:
+            with self.subTest(snapshots=sorted(snapshots)):
+                provider = agentcat.copilot_limits_from_user_response({"quota_snapshots": snapshots})
+                account = cli_probe.parse_copilot_user({"access_type_sku": "x", "quota_snapshots": snapshots})
+                self.assertEqual([q["id"] for q in provider["quotas"]], [w["id"] for w in account["windows"]])
+                headline = [q["id"] for q in provider["quotas"] if q["primary"]]
+                self.assertEqual(headline, [w["id"] for w in account["windows"] if w["primary"]])
+                self.assertEqual(len(headline), 1)
 
     def test_hosts_and_apps_oauth_token_shapes_are_supported(self):
         root = agentcat.HOME / ".config" / "github-copilot"
