@@ -247,7 +247,9 @@ CODEX_SESSIONS_CURSOR_FILE = AGENTCAT_HOME / "codex-sessions-cursor.json"
 # fixed scanner therefore keeps serving the old, wrong number forever. That is
 # exactly what happened to v2: the hardlink dedup landed without a bump, so
 # mirrored-home users kept a permanently doubled total.
-CODEX_SESSIONS_CURSOR_VERSION = 4  # 4: lastModel carried across zero-turn scans; forces a one-time rebuild
+# 5: a forked rollout's inherited cumulative total seeds its baseline instead of
+# being booked as new usage; forces a one-time rebuild.
+CODEX_SESSIONS_CURSOR_VERSION = 5
 # Claude Code stores its config under $CLAUDE_CONFIG_DIR when set (dotfiles-managed
 # / multi-account setups), otherwise ~/.claude. Honor it so those users' journals
 # and credentials are found instead of silently reading zero.
@@ -10092,12 +10094,45 @@ def codex_session_token_class_amounts(info: Dict[str, Any]) -> Optional[Dict[str
     return _codex_raw_delta_to_class_amounts(_codex_usage_raw_totals(info.get("last_token_usage")))
 
 
+def _codex_inherited_totals(
+    last_usage: Any,
+    last_delta: Optional[Dict[str, int]],
+    current_total: Dict[str, int],
+    forked: bool,
+) -> Optional[Dict[str, int]]:
+    """Usage a rollout's cumulative counter already held before its own first turn.
+
+    A forked session carries its parent's running total forward, so the first
+    ``total_token_usage`` in the new rollout restates usage the parent rollout
+    already recorded. Codex writes that restatement with a zeroed per-turn
+    block; counting it books the parent's whole history onto the fork's day.
+    """
+    if last_delta is None:
+        # A zeroed last_token_usage says the event itself spent nothing. With no
+        # per-turn block at all, only a fork marks the total as inherited:
+        # legacy total-only logs start their counter at the first real turn.
+        if isinstance(last_usage, dict) or forked:
+            return dict(current_total)
+        return None
+    if forked and _codex_totals_at_least(current_total, last_delta):
+        inherited = _codex_total_delta(last_delta, current_total)
+        return inherited if any(inherited.values()) else None
+    return None
+
+
 def codex_session_token_raw_delta(
     info: Dict[str, Any],
     counted_baseline: Optional[Dict[str, int]],
     raw_baseline: Optional[Dict[str, int]],
     saw_divergent_totals: bool,
-) -> Tuple[Optional[Dict[str, int]], Optional[Dict[str, int]], Optional[Dict[str, int]], bool]:
+    forked: bool = False,
+) -> Tuple[
+    Optional[Dict[str, int]],
+    Optional[Dict[str, int]],
+    Optional[Dict[str, int]],
+    bool,
+    Optional[Dict[str, int]],
+]:
     """Return the token delta for one Codex token_count event.
 
     Newer Codex builds can emit cumulative ``total_token_usage`` without a
@@ -10105,9 +10140,26 @@ def codex_session_token_raw_delta(
     prefer last-delta when present, but use total-delta when the cumulative
     stream shows a smaller non-divergent increment; when only total exists,
     derive the delta from the previous raw total baseline.
+
+    The last element is the inherited total this event seeded as the file's
+    baseline (see ``_codex_inherited_totals``), or None. Seeding both baselines
+    keeps the file in the precise non-divergent mode, so a repeated event is
+    still deduplicated through its unchanged cumulative total.
     """
-    last_delta = _codex_usage_raw_totals(info.get("last_token_usage"))
+    last_usage = info.get("last_token_usage")
+    last_delta = _codex_usage_raw_totals(last_usage)
     current_total = _codex_usage_raw_totals(info.get("total_token_usage"))
+    inherited: Optional[Dict[str, int]] = None
+    if (
+        current_total is not None
+        and raw_baseline is None
+        and counted_baseline is None
+        and not saw_divergent_totals
+    ):
+        inherited = _codex_inherited_totals(last_usage, last_delta, current_total, forked)
+        if inherited is not None:
+            counted_baseline = inherited
+            raw_baseline = inherited
     delta: Optional[Dict[str, int]] = None
     next_counted = counted_baseline
     next_raw = raw_baseline
@@ -10145,7 +10197,7 @@ def codex_session_token_raw_delta(
 
     if delta is not None and not any(delta.values()):
         delta = None
-    return delta, next_counted, next_raw, next_saw_divergent
+    return delta, next_counted, next_raw, next_saw_divergent, inherited
 
 
 CODEX_SESSION_FILES_MAX = 60000
@@ -10230,6 +10282,10 @@ def _empty_codex_cursor() -> Dict[str, Any]:
         "modelClasses": {},   # model -> {classKey -> tokens}
         "projects": {},       # cwd -> {tokens, last_active}
         "turns": 0,
+        # Forked thread id -> tokens its counter inherited from the parent (None
+        # until the fork's first cumulative total is read). state.sqlite repeats
+        # that inherited amount under the fork, so the thread reader subtracts it.
+        "forkBaselines": {},
     }
 
 
@@ -10292,6 +10348,14 @@ def _read_codex_sessions_cursor() -> Dict[str, Any]:
                 "sawDivergentTotals": bool(meta.get("sawDivergentTotals")),
                 "parseDrift": nonnegative_int(meta.get("parseDrift")) or 0,
             }
+            if meta.get("forked"):
+                cursor["files"][str(path_str)]["forked"] = True
+                cursor["files"][str(path_str)]["inheritedTokens"] = nonnegative_int(meta.get("inheritedTokens"))
+    fork_baselines = raw.get("forkBaselines")
+    if isinstance(fork_baselines, dict):
+        cursor["forkBaselines"] = {
+            str(thread_id): nonnegative_int(tokens) for thread_id, tokens in fork_baselines.items()
+        }
     cursor["daily"] = _coerce_int_map(raw.get("daily"))
     cursor["hourly"] = _coerce_int_map(raw.get("hourly"))
     model_daily = raw.get("modelDaily")
@@ -10518,6 +10582,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     model_daily: Dict[str, Dict[str, int]] = cursor["modelDaily"]
     model_classes: Dict[str, Dict[str, int]] = cursor["modelClasses"]
     projects: Dict[str, Any] = cursor["projects"]
+    fork_baselines: Dict[str, Optional[int]] = cursor.setdefault("forkBaselines", {})
 
     new_turns = 0
     # Persist the multi-MB cursor only when a file actually advanced; the
@@ -10561,9 +10626,15 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
         # "unknown" (2026-09-05: 58% of a day's Codex tokens).
         prev_model = meta.get("lastModel")
         current_model: Optional[str] = prev_model if isinstance(prev_model, str) else None
-        counted_raw_totals = _codex_coerce_raw_totals(meta.get("countedRawTotals")) if turn_index else None
-        raw_totals_baseline = _codex_coerce_raw_totals(meta.get("rawTotalsBaseline")) if turn_index else None
-        saw_divergent_totals = bool(meta.get("sawDivergentTotals")) if turn_index else False
+        # Baselines belong to the bytes already read, not to counted turns: a fork
+        # seeds its inherited total on an event that counts nothing, and the next
+        # incremental read must still measure growth from that seed.
+        resumed = prev_offset > 0
+        counted_raw_totals = _codex_coerce_raw_totals(meta.get("countedRawTotals")) if resumed else None
+        raw_totals_baseline = _codex_coerce_raw_totals(meta.get("rawTotalsBaseline")) if resumed else None
+        saw_divergent_totals = bool(meta.get("sawDivergentTotals")) if resumed else False
+        forked = bool(meta.get("forked")) if resumed else False
+        inherited_tokens = nonnegative_int(meta.get("inheritedTokens")) if resumed else None
         try:
             with path.open("rb") as fh:
                 fh.seek(prev_offset)
@@ -10593,6 +10664,12 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
                         if model:
                             current_model = model
                         continue
+                    if entry_type == "session_meta":
+                        # A fork embeds its parent's session_meta right after its
+                        # own; only the forked one names a source thread.
+                        if payload.get("forked_from_id"):
+                            forked = True
+                        continue
                     if entry_type != "event_msg" or payload.get("type") != "token_count":
                         continue
                     info = payload.get("info")
@@ -10600,12 +10677,27 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
                         if info is not None:
                             parse_drift += 1
                         continue
-                    raw_delta, counted_raw_totals, raw_totals_baseline, saw_divergent_totals = codex_session_token_raw_delta(
+                    had_total_baseline = raw_totals_baseline is not None
+                    (
+                        raw_delta,
+                        counted_raw_totals,
+                        raw_totals_baseline,
+                        saw_divergent_totals,
+                        inherited_totals,
+                    ) = codex_session_token_raw_delta(
                         info,
                         counted_raw_totals,
                         raw_totals_baseline,
                         saw_divergent_totals,
+                        forked,
                     )
+                    if forked and inherited_tokens is None and not had_total_baseline and raw_totals_baseline is not None:
+                        # Known from the first cumulative total on: zero for a fork
+                        # whose counter started fresh (subagent forks).
+                        inherited_tokens = (
+                            int(inherited_totals["input"]) + int(inherited_totals["output"])
+                            if inherited_totals else 0
+                        )
                     amounts = _codex_raw_delta_to_class_amounts(raw_delta)
                     if amounts is None:
                         continue
@@ -10664,6 +10756,11 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
             "sawDivergentTotals": saw_divergent_totals,
             "parseDrift": parse_drift,
         }
+        if forked:
+            file_cursors[identity]["forked"] = True
+            file_cursors[identity]["inheritedTokens"] = inherited_tokens
+            if identity.startswith("session:"):
+                fork_baselines[identity[len("session:"):]] = inherited_tokens
 
         if new_offset == size:
             cached = identity_cache[str(path)]
@@ -10801,6 +10898,16 @@ def _sqlite_db_stamp(db_path: Path) -> Optional[Tuple[Any, ...]]:
     )
 
 
+def _codex_fork_baselines() -> Dict[str, Optional[int]]:
+    """Forked thread id -> tokens inherited from its parent, per the last rollout scan."""
+    try:
+        baselines = load_codex_sessions_cursor().get("forkBaselines")
+    except Exception as exc:  # the thread table must stay readable without a cursor
+        logging.debug("_codex_fork_baselines failed: %s", exc)
+        return {}
+    return baselines if isinstance(baselines, dict) else {}
+
+
 def codex_sqlite_snapshot() -> Dict[str, Any]:
     global _CODEX_SQLITE_SNAPSHOT_MEMO
     paths = codex_state_sqlite_paths()
@@ -10820,7 +10927,16 @@ def codex_sqlite_snapshot() -> Dict[str, Any]:
     db_path = paths[-1]
     today_key = day_key_for_timestamp(dt.datetime.now(dt.timezone.utc))
     db_stamp = _sqlite_db_stamp(db_path)
-    memo_key = (str(db_path), db_stamp, today_key)
+    # Codex stores a fork's tokens_used as the last cumulative total in its rollout,
+    # which still contains everything the parent thread spent. The parent row holds
+    # that same usage, so each fork is reduced by the part it inherited.
+    fork_baselines = _codex_fork_baselines()
+    memo_key = (
+        str(db_path),
+        db_stamp,
+        today_key,
+        tuple(sorted((thread_id, -1 if tokens is None else int(tokens)) for thread_id, tokens in fork_baselines.items())),
+    )
     if db_stamp is not None and _CODEX_SQLITE_SNAPSHOT_MEMO is not None and _CODEX_SQLITE_SNAPSHOT_MEMO[0] == memo_key:
         return attach_codex_usage_breakdown(copy.deepcopy(_CODEX_SQLITE_SNAPSHOT_MEMO[1]))
     result["source"] = snapshot_source_label(db_path)
@@ -10835,8 +10951,9 @@ def codex_sqlite_snapshot() -> Dict[str, Any]:
         updated_col = "updated_at" if "updated_at" in columns else ("created_at" if "created_at" in columns else "null")
         rollout_col = "rollout_path" if "rollout_path" in columns else "null"
         cwd_col = "cwd" if "cwd" in columns else "null"
+        id_col = "id" if "id" in columns else "null"
         rows = conn.execute(
-            f"select tokens_used, {model_col}, {updated_col}, {rollout_col}, {cwd_col} from threads where tokens_used is not null"
+            f"select tokens_used, {model_col}, {updated_col}, {rollout_col}, {cwd_col}, {id_col} from threads where tokens_used is not null"
         ).fetchall()
         if cwd_col == "null":
             # Codex schemas without cwd cannot attribute thread token totals to projects.
@@ -10859,13 +10976,26 @@ def codex_sqlite_snapshot() -> Dict[str, Any]:
     db_scope = str(codex_home())
     if len(_CODEX_ROLLOUT_MODEL_CACHE) > 100000:
         _CODEX_ROLLOUT_MODEL_CACHE.clear()
-    for tokens_raw, model_raw, updated_raw, rollout_raw, cwd_raw in rows:
+    for tokens_raw, model_raw, updated_raw, rollout_raw, cwd_raw, thread_id_raw in rows:
         try:
             tokens = int(tokens_raw or 0)
         except (TypeError, ValueError):
             continue
         if tokens <= 0:
             continue
+        if fork_baselines:
+            thread_id = str(thread_id_raw or "").strip().lower()
+            if not thread_id and rollout_raw:
+                thread_id = _session_identity(Path(str(rollout_raw))) or ""
+            if thread_id in fork_baselines:
+                inherited = fork_baselines[thread_id]
+                if inherited is None:
+                    # No cumulative total read from this fork yet, so whatever the
+                    # row reports so far is the parent's. Count it once known.
+                    continue
+                tokens -= int(inherited)
+                if tokens <= 0:
+                    continue
         when = parse_timestamp(updated_raw)
         add_to_periods(result["tokens"], tokens, when)
         add_to_daily(result["dailyTokens"], tokens, when)
