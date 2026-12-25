@@ -89,6 +89,16 @@ class ProfileCommandTests(unittest.TestCase):
         # No credential was created or copied.
         self.assertEqual(list(home.iterdir()), [])
 
+    def test_profile_launcher_is_recognised_as_the_home_launcher(self):
+        # An account row takes its command name from the launcher scan, which
+        # used to stop at the `exec` this launcher starts with.
+        import agentcat_home_signatures as signatures
+
+        self.assertEqual(self.run_cli("profile", "add", "claude", "two")[0], 0)
+        rows = signatures.collect_candidates(self.home, (self.home / ".local" / "bin",), (), {})
+        launchers = {str(row["path"]): row["launchers"] for row in rows}
+        self.assertEqual(launchers.get(str(self.agentcat_home / "homes" / "claude-two")), ["claude-two"])
+
     def test_claude_launcher_uses_config_dir_and_login_hint(self):
         code, out, _ = self.run_cli("profile", "add", "claude", "two")
         self.assertEqual(code, 0)
