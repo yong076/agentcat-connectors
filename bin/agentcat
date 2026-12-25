@@ -317,6 +317,9 @@ CONNECTOR_CAPABILITIES = (
     "activity.memory",
     "activity.runtimeModes",
     "connector.config",
+    # Compatibility alias: released macOS builds enable their provider
+    # switches on this name. Same GET/POST /v1/config as connector.config.
+    "config.providers",
     "connections.openrouter.v1",
     "connections.codex.appServer.v1",
     "connections.managedAccounts.v1",
