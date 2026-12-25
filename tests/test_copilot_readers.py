@@ -84,13 +84,30 @@ class CopilotReadersTests(unittest.TestCase):
         self.assertEqual(set(result['models']), {'main', 'aux'})
         self.assert_tokens(result, 132, 70, 22)
 
-    def test_same_model_uses_summary_instead_of_partial_calls(self):
+    def test_same_model_is_counted_once_when_calls_and_summary_overlap(self):
         for call in [event('assistant.usage', model='main', inputTokens=9),
                      event('model.model_call_success', model='main', responseUsage={'prompt_tokens': 9})]:
             with self.subTest(kind=call['type']):
+                # The call keeps its own row; the summary adds only what it has beyond it.
                 count, result = self.parse([call, shutdown(main=usage())])
-                self.assertEqual(count, 1)
+                self.assertEqual(count, 2)
                 self.assert_tokens(result)
+
+    def test_logged_calls_keep_their_time_and_the_summary_adds_the_rest_at_shutdown(self):
+        call = {'type': 'assistant.usage', 'timestamp': '2026-01-02T01:00:00Z',
+                'data': dict(model='main', apiCallId='one', inputTokens=40, outputTokens=5)}
+        records = app.copilot_usage_records([call, shutdown(main=usage())])
+        self.assertEqual([(model, when.strftime('%H:%M')) for model, _, when in records],
+                         [('main', '01:00'), ('main', '03:04')])
+        self.assertEqual(sum(sum(metrics.values()) for _, metrics, _ in records), 120)
+
+    def test_fully_logged_model_gets_nothing_extra_from_its_summary(self):
+        calls = [{'type': 'assistant.usage', 'timestamp': '2026-01-02T0%d:00:00Z' % hour,
+                  'data': dict(model='main', apiCallId=str(hour), inputTokens=50, outputTokens=10,
+                               cacheReadTokens=15, cacheWriteTokens=5)} for hour in (1, 2)]
+        records = app.copilot_usage_records(calls + [shutdown(main=usage())])
+        self.assertEqual([when.strftime('%H:%M') for _, _, when in records], ['01:00', '02:00'])
+        self.assertEqual(sum(sum(metrics.values()) for _, metrics, _ in records), 120)
 
     def test_identical_shutdowns_count_once(self):
         summary = shutdown(main=usage())
@@ -126,8 +143,10 @@ class CopilotReadersTests(unittest.TestCase):
             event('assistant.message', model='c', outputTokens=8), shutdown(main=usage()),
             event('assistant.usage', model='main', inputTokens=10),
             shutdown(main=usage(), a=usage(), b=usage(9, 0, 0, 0), c=usage(0, 8, 0, 0))])
-        self.assertEqual(count, 4)
-        self.assert_tokens(result, 257, 129, 48, 60, 20)
+        # Four rows from the first run, then the second run's logged call. The
+        # unchanged summaries of a, b and c add nothing: their baselines hold.
+        self.assertEqual(count, 5)
+        self.assert_tokens(result, 267, 139, 48, 60, 20)
 
     def test_zero_per_call_usage_does_not_suppress_real_sources(self):
         zero = event('assistant.usage', inputTokens=0)
