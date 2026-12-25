@@ -42,7 +42,10 @@ class ReaderAccountingMigrationTests(unittest.TestCase):
 
     def assert_saved(self, provider, key, total):
         state = json.loads(app.project_daily_state_file().read_text())
-        self.assertEqual(state[provider + 'AccountingVersion'], 1)
+        current = {'grok': app.GROK_ACCOUNTING_STATE_VERSION,
+                   'copilot': app.COPILOT_ACCOUNTING_STATE_VERSION,
+                   'opencode': app.OPENCODE_ACCOUNTING_STATE_VERSION}
+        self.assertEqual(state[provider + 'AccountingVersion'], current[provider])
         self.assertEqual(state['baselines'][key], total)
         self.assertNotIn(key, state['modelBaselines'])
 
@@ -63,6 +66,26 @@ class ReaderAccountingMigrationTests(unittest.TestCase):
         path.write_text('\n'.join(json.dumps(row) for row in records))
         self.assertEqual(app.update_project_daily({'copilot': app.copilot_snapshot()}, now=self.now),
                          {self.day: {'fixture-session': 50}})
+
+    def test_copilot_state_from_the_previous_accounting_version_is_reseeded(self):
+        # The reader now recovers main-model usage that only the shutdown summary
+        # holds. A baseline saved before that must not book the recovered history
+        # onto today; other providers keep theirs.
+        state = {'version': app.PROJECT_DAILY_STATE_VERSION,
+                 'grokAccountingVersion': app.GROK_ACCOUNTING_STATE_VERSION,
+                 'copilotAccountingVersion': app.COPILOT_ACCOUNTING_STATE_VERSION - 1,
+                 'opencodeAccountingVersion': app.OPENCODE_ACCOUNTING_STATE_VERSION,
+                 'baselines': {'copilot|fixture': 5000, 'opencode|fixture': 330, 'claude|unrelated': 700},
+                 'modelBaselines': {'copilot|fixture': {'test-model': {'tokens': 5000, 'classes': None}}}}
+        app.project_daily_state_file().write_text(json.dumps(state))
+
+        loaded = app.load_project_daily_state()
+
+        self.assertEqual(loaded['baselines'], {'opencode|fixture': 330, 'claude|unrelated': 700})
+        self.assertEqual(loaded['modelBaselines'], {})
+        state['copilotAccountingVersion'] = app.COPILOT_ACCOUNTING_STATE_VERSION
+        app.project_daily_state_file().write_text(json.dumps(state))
+        self.assertEqual(app.load_project_daily_state()['baselines']['copilot|fixture'], 5000)
 
     def test_opencode_v1_history_reseeds_new_generation_then_books_growth(self):
         database = self.root / 'opencode.db'
