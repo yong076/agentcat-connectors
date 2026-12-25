@@ -871,6 +871,49 @@ COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
 
 
 COPILOT_METERED_IDS = ("copilot:ai_credits", "copilot:premium_interactions")
+# Quota id and the snapshot keys it is reported under, in display order.
+COPILOT_COUNTERS = (
+    ("copilot:ai_credits", ("ai_credits", "aiCredits")),
+    ("copilot:premium_interactions", ("premium_interactions", "premiumInteractions")),
+    ("copilot:chat", ("chat",)),
+    ("copilot:completions", ("completions",)),
+)
+
+
+def copilot_counters(payload: Any) -> List[Dict[str, Any]]:
+    """Every countable Copilot quota of one seat, in display order.
+
+    The per-account and the provider-level reader both start here, so a
+    provider and its account row list the same counters. An unlimited counter
+    cannot run out, and a snapshot without a positive count is the placeholder
+    Business and token-billing seats report.
+    """
+    if not isinstance(payload, dict):
+        return []
+    snapshots = payload.get("quota_snapshots")
+    if not isinstance(snapshots, dict):
+        snapshots = payload.get("quotaSnapshots")
+    if not isinstance(snapshots, dict):
+        return []
+    counters = []
+    for quota_id, keys in COPILOT_COUNTERS:
+        snap = next((snapshots[key] for key in keys if isinstance(snapshots.get(key), dict)), None)
+        if snap is None or snap.get("unlimited"):
+            continue
+        entitlement = _number(snap.get("entitlement"))
+        remaining = _number(snap.get("remaining"))
+        if not entitlement and not remaining:
+            continue
+        percent_left = _number(snap.get("percent_remaining"))
+        if percent_left is None:
+            percent_left = _number(snap.get("percentRemaining"))
+        if percent_left is None and entitlement and remaining is not None:
+            percent_left = remaining * 100.0 / entitlement
+        if percent_left is None:
+            continue
+        counters.append({"id": quota_id, "percentRemaining": _clamp(percent_left),
+                         "entitlement": entitlement, "remaining": remaining})
+    return counters
 
 
 def copilot_headline(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -892,26 +935,16 @@ def parse_copilot_user(payload: Any) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         return {"windows": [], "subscribed": False}
     sku = str(payload.get("access_type_sku") or "")
-    snapshots = payload.get("quota_snapshots") if isinstance(payload.get("quota_snapshots"), dict) else {}
     reset = _iso_epoch(payload.get("quota_reset_date_utc") or payload.get("quota_reset_date"))
+    labels = {"copilot:ai_credits": "AI credits", "copilot:premium_interactions": "Premium",
+              "copilot:chat": "Chat", "copilot:completions": "Completions"}
     windows = []
-    for key, label in (("ai_credits", "AI credits"), ("premium_interactions", "Premium"), ("chat", "Chat"), ("completions", "Completions")):
-        snap = snapshots.get(key)
-        if not isinstance(snap, dict) or snap.get("unlimited"):
-            continue
-        entitlement = _number(snap.get("entitlement"))
-        remaining = _number(snap.get("remaining"))
-        percent_left = _number(snap.get("percent_remaining"))
-        if percent_left is None and entitlement and remaining is not None:
-            percent_left = remaining * 100.0 / entitlement
-        if percent_left is None or (not entitlement and not remaining):
-            continue  # placeholder snapshot: no usable signal
-        used = _clamp(100.0 - percent_left)
+    for counter in copilot_counters(payload):
         windows.append({
-            "id": f"copilot:{key}", "label": label, "windowDurationMins": None,
-            "usedPercent": used, "remainingPercent": 100.0 - used, "resetsAt": reset,
-            "model": None, "primary": False,
-            "remainingCount": remaining, "entitlement": entitlement,
+            "id": counter["id"], "label": labels[counter["id"]], "windowDurationMins": None,
+            "usedPercent": 100.0 - counter["percentRemaining"], "remainingPercent": counter["percentRemaining"],
+            "resetsAt": reset, "model": None, "primary": False,
+            "remainingCount": counter["remaining"], "entitlement": counter["entitlement"],
         })
     headline = copilot_headline(windows)
     if headline is not None:

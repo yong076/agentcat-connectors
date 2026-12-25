@@ -228,26 +228,41 @@ class CopilotQuotaTests(WP30TestCase):
         sys.path.insert(0, str(REPO_ROOT / "lib"))
         import agentcat_cli_probe as cli_probe
 
-        payloads = [
-            {"premium_interactions": {"entitlement": 300, "remaining": 120},
-             "chat": {"entitlement": 0, "remaining": 0, "unlimited": True}},
-            {"chat": {"entitlement": 50, "remaining": 0},
-             "completions": {"entitlement": 2000, "remaining": 2000}},
-            {"chat": {"entitlement": 50, "remaining": 50},
-             "completions": {"entitlement": 2000, "remaining": 500}},
-            {"ai_credits": {"entitlement": 0, "remaining": 0},
-             "premium_interactions": {"entitlement": 300, "remaining": 120}},
-            {"ai_credits": {"entitlement": 1500, "remaining": 1200},
-             "premium_interactions": {"entitlement": 300, "remaining": 0}},
+        premium, chat, completions, credits = (
+            "copilot:premium_interactions", "copilot:chat", "copilot:completions", "copilot:ai_credits")
+        # (snapshots, counters both readers list, the one headline)
+        cases = [
+            ({"premium_interactions": {"entitlement": 300, "remaining": 120},
+              "chat": {"entitlement": 0, "remaining": 0, "unlimited": True}}, [premium], premium),
+            ({"chat": {"entitlement": 50, "remaining": 0},
+              "completions": {"entitlement": 2000, "remaining": 2000}}, [chat, completions], chat),
+            # Not the first counter: the one closest to running out.
+            ({"chat": {"entitlement": 50, "remaining": 50},
+              "completions": {"entitlement": 2000, "remaining": 500}}, [chat, completions], completions),
+            ({"ai_credits": {"entitlement": 0, "remaining": 0},
+              "premium_interactions": {"entitlement": 300, "remaining": 120}}, [premium], premium),
+            ({"ai_credits": {"entitlement": 1500, "remaining": 1200},
+              "premium_interactions": {"entitlement": 300, "remaining": 0}}, [credits, premium], credits),
+            # A percentage with no count behind it is a placeholder for both readers.
+            ({"ai_credits": {"percent_remaining": 80},
+              "premium_interactions": {"entitlement": 300, "remaining": 120}}, [premium], premium),
+            ({"premium_interactions": {"entitlement": 0, "percent_remaining": 100},
+              "chat": {"entitlement": 50, "remaining": 10}}, [chat], chat),
+            # Either key style.
+            ({"aiCredits": {"entitlement": 1500, "remaining": 1200, "percentRemaining": 80},
+              "premiumInteractions": {"entitlement": 300, "remaining": 0}}, [credits, premium], credits),
         ]
-        for snapshots in payloads:
-            with self.subTest(snapshots=sorted(snapshots)):
-                provider = agentcat.copilot_limits_from_user_response({"quota_snapshots": snapshots})
-                account = cli_probe.parse_copilot_user({"access_type_sku": "x", "quota_snapshots": snapshots})
-                self.assertEqual([q["id"] for q in provider["quotas"]], [w["id"] for w in account["windows"]])
-                headline = [q["id"] for q in provider["quotas"] if q["primary"]]
-                self.assertEqual(headline, [w["id"] for w in account["windows"] if w["primary"]])
-                self.assertEqual(len(headline), 1)
+        for snapshots, listed, headline in cases:
+            for container in ("quota_snapshots", "quotaSnapshots"):
+                with self.subTest(snapshots=sorted(snapshots), container=container):
+                    provider = agentcat.copilot_limits_from_user_response({container: snapshots})
+                    account = cli_probe.parse_copilot_user({"access_type_sku": "x", container: snapshots})
+                    self.assertEqual([q["id"] for q in provider["quotas"]], listed)
+                    self.assertEqual([w["id"] for w in account["windows"]], listed)
+                    self.assertEqual([q["id"] for q in provider["quotas"] if q["primary"]], [headline])
+                    self.assertEqual([w["id"] for w in account["windows"] if w["primary"]], [headline])
+                    for quota, window in zip(provider["quotas"], account["windows"]):
+                        self.assertEqual(quota["usedPercent"], window["usedPercent"])
 
     def test_hosts_and_apps_oauth_token_shapes_are_supported(self):
         root = agentcat.HOME / ".config" / "github-copilot"

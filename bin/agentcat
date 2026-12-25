@@ -7977,39 +7977,26 @@ def copilot_limits_from_user_response(
     limits["source"] = source
     plan = first_present(payload.get("copilotPlan"), payload.get("copilot_plan"))
     limits["planType"] = plan.strip() if isinstance(plan, str) and plan.strip() else None
-    snapshots = first_present(payload.get("quotaSnapshots"), payload.get("quota_snapshots"))
-    snapshots = snapshots if isinstance(snapshots, dict) else {}
     reset_at = first_of_next_month_epoch(now)
     quotas: List[Dict[str, Any]] = []
-
-    def append_quota(keys: Tuple[str, ...], quota_id: str, label: str, unit: str = "requests") -> None:
-        raw = None
-        for key in keys:
-            if isinstance(snapshots.get(key), dict):
-                raw = snapshots[key]
-                break
-        # An unlimited counter is not a quota: nothing can run out.
-        if not isinstance(raw, dict) or raw.get("unlimited"):
-            return
-        entitlement = float_value(raw.get("entitlement"))
-        remaining = float_value(raw.get("remaining"))
-        percent_remaining = float_percent(
-            first_present(raw.get("percentRemaining"), raw.get("percent_remaining"))
-        )
-        # Business/token-billing seats expose explicit zero-value placeholders.
-        if entitlement == 0 and remaining == 0:
-            return
-        if percent_remaining is None and entitlement is not None and entitlement > 0 and remaining is not None:
-            percent_remaining = float_percent((remaining / entitlement) * 100.0)
-        if percent_remaining is None:
-            return
+    labels = {
+        "copilot:ai_credits": ("AI credits", "credits"),
+        "copilot:premium_interactions": ("Premium interactions", "requests"),
+        "copilot:chat": ("Chat", "requests"),
+        "copilot:completions": ("Completions", "requests"),
+    }
+    # Same counters, order and headline as the per-account reader
+    # (cli_probe.parse_copilot_user): both read cli_probe.copilot_counters.
+    for counter in cli_probe.copilot_counters(payload):
+        label, unit = labels[counter["id"]]
+        entitlement, remaining = counter["entitlement"], counter["remaining"]
         used = None
         if entitlement is not None and remaining is not None:
             used = max(entitlement - remaining, 0.0)
         entry = quota_entry(
-            quota_id,
+            counter["id"],
             label,
-            used_percent=100.0 - percent_remaining,
+            used_percent=100.0 - counter["percentRemaining"],
             used=used,
             remaining=remaining,
             limit=entitlement,
@@ -8021,12 +8008,6 @@ def copilot_limits_from_user_response(
         entry["primary"] = False
         quotas.append(entry)
 
-    # Same counters, order and headline as the per-account reader
-    # (cli_probe.parse_copilot_user), so a provider and its account row agree.
-    append_quota(("aiCredits", "ai_credits"), "copilot:ai_credits", "AI credits", "credits")
-    append_quota(("premiumInteractions", "premium_interactions"), "copilot:premium_interactions", "Premium interactions")
-    append_quota(("chat",), "copilot:chat", "Chat")
-    append_quota(("completions",), "copilot:completions", "Completions")
     # Monthly counters have no weekly or five-hour figure to stand in for the
     # account, so one of them is marked as the headline.
     headline = cli_probe.copilot_headline(quotas)
