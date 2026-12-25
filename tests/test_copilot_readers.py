@@ -136,6 +136,63 @@ class CopilotReadersTests(unittest.TestCase):
         self.assertEqual(set(result['models']), {'other'})
         self.assert_tokens(result)
 
+    def test_unlabelled_call_counts_while_its_run_has_no_summary(self):
+        # Nothing says a summary will ever hold it, so a labelled call later in
+        # the same open run must not drop it.
+        count, result = self.parse([
+            event('model.model_call_success', callId='one', responseUsage={'prompt_tokens': 500}),
+            event('session.model_change', newModel='m'),
+            event('model.model_call_success', callId='two', responseUsage={'prompt_tokens': 100})])
+        self.assertEqual(count, 2)
+        self.assertEqual(result['tokens']['all'], 600)
+
+    def test_auxiliary_call_under_the_selected_models_label_keeps_the_summary_total(self):
+        # An auxiliary call can carry no model of its own and inherit the label
+        # of the selected one. Its row stays; the summary adds only the rest.
+        count, result = self.parse([
+            event('session.model_change', newModel='main'),
+            event('model.model_call_success', callId='one', responseUsage={'prompt_tokens': 10, 'completion_tokens': 2}),
+            shutdown(main=usage())])
+        self.assertEqual(count, 2)
+        self.assertEqual(set(result['models']), {'main'})
+        self.assert_tokens(result)
+
+    def test_logged_call_is_labelled_by_its_own_model_not_the_selected_one(self):
+        # Shape of the CLI's own log: the call names its model under modelCall,
+        # while the session label still says the selected model.
+        count, result = self.parse([
+            event('session.model_change', newModel='main'),
+            event('model.model_call_success', callId='one', modelCall={'model': 'aux', 'api_endpoint': '/responses'},
+                  responseUsage={'prompt_tokens': 10, 'completion_tokens': 2}),
+            shutdown(main=usage())])
+        self.assertEqual(count, 2)
+        self.assertEqual(set(result['models']), {'main', 'aux'})
+        # The selected model keeps its whole summary: nothing of the auxiliary call is taken from it.
+        self.assert_tokens(result, 132, 70, 22)
+
+    def test_message_counts_never_add_to_a_run_that_has_calls_or_a_summary(self):
+        # A message carries only the label of the last model any event named,
+        # so its output count would repeat usage the summary already holds.
+        message = event('assistant.message', model='other', outputTokens=50)
+        count, result = self.parse([message, shutdown(main=usage())])
+        self.assertEqual(count, 1)
+        self.assertEqual(set(result['models']), {'main'})
+        self.assert_tokens(result)
+        call = event('model.model_call_success', model='aux', callId='one',
+                     responseUsage={'prompt_tokens': 10, 'completion_tokens': 2})
+        count, result = self.parse([call, event('assistant.message', model='other', outputTokens=50)])
+        self.assertEqual(count, 1)
+        self.assertEqual(set(result['models']), {'aux'})
+        self.assertEqual(result['tokens']['all'], 12)
+
+    def test_calls_logged_before_a_crash_and_the_summary_after_a_resume_both_count(self):
+        call = event('model.model_call_success', model='aux', callId='one',
+                     responseUsage={'prompt_tokens': 10, 'completion_tokens': 2})
+        count, result = self.parse([call, event('session.resume'), shutdown(main=usage())])
+        self.assertEqual(count, 2)
+        self.assertEqual(set(result['models']), {'main', 'aux'})
+        self.assert_tokens(result, 132, 70, 22)
+
     def test_partial_summary_keeps_fallback_baselines_and_zero_delta_coverage(self):
         count, result = self.parse([
             event('assistant.usage', model='a', **usage()),
@@ -143,8 +200,10 @@ class CopilotReadersTests(unittest.TestCase):
             event('assistant.message', model='c', outputTokens=8), shutdown(main=usage()),
             event('assistant.usage', model='main', inputTokens=10),
             shutdown(main=usage(), a=usage(), b=usage(9, 0, 0, 0), c=usage(0, 8, 0, 0))])
-        # Four rows from the first run, then the second run's logged call. The
-        # unchanged summaries of a, b and c add nothing: their baselines hold.
+        # First run: a's logged call and main's summary. b comes from the other
+        # per-call source and c from a message count, so neither is booked yet.
+        # Second run: main's logged call, then b and c from their summaries;
+        # a's summary adds nothing, its baseline already holds the call.
         self.assertEqual(count, 5)
         self.assert_tokens(result, 267, 139, 48, 60, 20)
 

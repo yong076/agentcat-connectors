@@ -9523,9 +9523,10 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
     """Per-call usage where it is logged; cumulative shutdown summaries add the rest.
 
     Recent CLI versions log calls for auxiliary models only and report the main
-    model in the session.shutdown summary, so the choice is made per model.
-    Rows already counted from calls keep their own time: a summary only adds
-    what its model has beyond them.
+    model in the session.shutdown summary, so a run can need both. Rows counted
+    from calls keep their own time: a summary only adds what its model has
+    beyond them. A run ends at session.shutdown; the tail after the last one is
+    still open and has no summary yet.
     """
     current_model: Optional[str] = None
     calls: Dict[str, List[Any]] = {"assistant.usage": [], "model.model_call_success": []}
@@ -9538,18 +9539,16 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
 
     def close_run(deltas: Dict[str, Dict[str, int]], closed_at: Any) -> None:
         """Book one run: `deltas` is its shutdown summary, empty while it is still open."""
-        # An unlabelled call cannot be told apart from a labelled model of the same run.
-        labelled = (set(deltas) - {"copilot-auto"}
-                    or any(set(totals) - {"copilot-auto"} for totals in call_totals.values())
-                    or any(model != "copilot-auto" for model, _, _ in messages))
+        # One per-call source per run: both can describe the same calls.
+        source = next((name for name, rows in calls.items() if rows), None)
+        # An unlabelled call cannot be matched against the models a summary
+        # names, and that summary may already hold it. Without one it counts.
+        summarized = bool(set(deltas) - {"copilot-auto"})
         logged: Dict[str, Dict[str, int]] = {}
-        for source, rows in calls.items():
-            # One per-call source per model: both can describe the same calls.
-            fresh = {model for model in call_totals[source]
-                     if model not in logged and not (labelled and model == "copilot-auto")}
-            records.extend(row for row in rows if row[0] in fresh)
-            for model in fresh:
-                logged[model] = call_totals[source][model]
+        if source:
+            logged = {model: totals for model, totals in call_totals[source].items()
+                      if not (summarized and model == "copilot-auto")}
+            records.extend(row for row in calls[source] if row[0] in logged)
         for model, delta in deltas.items():
             # The summary is cumulative, so it already contains the calls booked above.
             rest = {field: max(value - logged.get(model, {}).get(field, 0), 0) for field, value in delta.items()}
@@ -9565,9 +9564,11 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
             unconfirmed.add(model)
             for field, value in totals.items():
                 prior[field] = prior.get(field, 0) + value
+        if logged or deltas:
+            return
+        # Output counts on messages are the last resort, for a run with nothing
+        # else: their label is only the last model any event named.
         for model, metrics, timestamp in messages:
-            if model in deltas or model in logged:
-                continue
             records.append((model, metrics, timestamp))
             prior = previous.setdefault(model, {})
             unconfirmed.add(model)
@@ -9599,7 +9600,8 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
                 if key in seen[kind]:
                     continue
                 seen[kind].add(key)
-            model = current_model or "copilot-auto"
+            # The call's own model wins over the label inherited from the session.
+            model = normalized_model_name(data.get("callModel")) or current_model or "copilot-auto"
             calls[kind].append((model, normalized, when))
             totals = call_totals[kind].setdefault(model, {})
             for field in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"):
@@ -9639,6 +9641,11 @@ def copilot_usage_event_projection(event: Dict[str, Any]) -> Optional[Dict[str, 
         value = nonnegative_int(source.get(name))
         if value is not None:
             data[name] = value
+    call = source.get("modelCall")
+    if isinstance(call, dict) and isinstance(call.get("model"), str):
+        # A logged call names its own model here; the other labels in the log
+        # are whatever model the session last selected or mentioned.
+        data["callModel"] = call["model"][:256]
     response = source.get("responseUsage")
     if isinstance(response, dict):
         details = response.get("prompt_tokens_details")
