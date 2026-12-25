@@ -76,11 +76,58 @@ class CopilotReadersTests(unittest.TestCase):
         self.assert_tokens(result)
         self.assertEqual(set(result['models']), {'chosen'})
 
-    def test_model_call_wins_over_shutdown_in_same_segment(self):
+    def test_auxiliary_call_and_main_summary_both_count(self):
+        call = event('model.model_call_success', model='aux', callId='one',
+                     responseUsage={'prompt_tokens': 10, 'completion_tokens': 2})
+        count, result = self.parse([call, call, shutdown(main=usage())])
+        self.assertEqual(count, 2)
+        self.assertEqual(set(result['models']), {'main', 'aux'})
+        self.assert_tokens(result, 132, 70, 22)
+
+    def test_same_model_uses_summary_instead_of_partial_calls(self):
+        for call in [event('assistant.usage', model='main', inputTokens=9),
+                     event('model.model_call_success', model='main', responseUsage={'prompt_tokens': 9})]:
+            with self.subTest(kind=call['type']):
+                count, result = self.parse([call, shutdown(main=usage())])
+                self.assertEqual(count, 1)
+                self.assert_tokens(result)
+
+    def test_identical_shutdowns_count_once(self):
+        summary = shutdown(main=usage())
+        count, result = self.parse([summary, summary])
+        self.assertEqual(count, 1)
+        self.assert_tokens(result)
+
+    def test_resumed_shutdown_adds_only_growth(self):
+        count, result = self.parse([shutdown(main=usage()), event('session.resume'),
+                                    shutdown(main=usage(200, 30))])
+        self.assertEqual(count, 2)
+        self.assert_tokens(result, 230, 160, 30)
+
+    def test_calls_without_shutdown_metrics_keep_source_priority(self):
+        count, result = self.parse([
+            event('model.model_call_success', model='m', responseUsage={'prompt_tokens': 9}),
+            event('assistant.usage', model='m', **usage()),
+            event('assistant.message', model='m', outputTokens=8), event('session.shutdown')])
+        self.assertEqual(count, 1)
+        self.assert_tokens(result)
+
+    def test_unlabelled_call_does_not_override_labelled_summary(self):
         count, result = self.parse([event('model.model_call_success', responseUsage={'completion_tokens': 7}),
                                     shutdown(other=usage())])
         self.assertEqual(count, 1)
-        self.assertEqual(result['tokens']['all'], 7)
+        self.assertEqual(set(result['models']), {'other'})
+        self.assert_tokens(result)
+
+    def test_partial_summary_keeps_fallback_baselines_and_zero_delta_coverage(self):
+        count, result = self.parse([
+            event('assistant.usage', model='a', **usage()),
+            event('model.model_call_success', model='b', responseUsage={'prompt_tokens': 9}),
+            event('assistant.message', model='c', outputTokens=8), shutdown(main=usage()),
+            event('assistant.usage', model='main', inputTokens=10),
+            shutdown(main=usage(), a=usage(), b=usage(9, 0, 0, 0), c=usage(0, 8, 0, 0))])
+        self.assertEqual(count, 4)
+        self.assert_tokens(result, 257, 129, 48, 60, 20)
 
     def test_zero_per_call_usage_does_not_suppress_real_sources(self):
         zero = event('assistant.usage', inputTokens=0)

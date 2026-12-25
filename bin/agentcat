@@ -266,7 +266,7 @@ PROJECT_DAILY_STATE_VERSION = 2
 # Provider accounting revisions live inside the shared project-daily state so
 # a source-specific correction never invalidates unrelated provider baselines.
 GROK_ACCOUNTING_STATE_VERSION = 2
-COPILOT_ACCOUNTING_STATE_VERSION = 1
+COPILOT_ACCOUNTING_STATE_VERSION = 2
 OPENCODE_ACCOUNTING_STATE_VERSION = 1
 PROJECT_DAILY_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PROJECT_COST_CLASS_KEYS = ("input", "output", "cacheRead", "cacheWrite")
@@ -9520,7 +9520,7 @@ def copilot_shutdown_deltas(metrics: Any, previous: Dict[str, Dict[str, int]],
 
 
 def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
-    """Choose a nonzero usage source per run ending at session.shutdown."""
+    """Prefer cumulative shutdown deltas, filling missing models from each run."""
     current_model: Optional[str] = None
     calls: Dict[str, List[Any]] = {"assistant.usage": [], "model.model_call_success": []}
     seen: Dict[str, Set[str]] = {kind: set() for kind in calls}
@@ -9529,6 +9529,30 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
     records: List[Any] = []
     previous: Dict[str, Dict[str, int]] = {}
     unconfirmed: Set[str] = set()
+
+    def append_fallbacks(covered: Set[str]) -> None:
+        # An unlabelled call may belong to any known model in this run.
+        if (covered - {"copilot-auto"} or any(set(totals) - {"copilot-auto"} for totals in call_totals.values())
+                or any(model != "copilot-auto" for model, _, _ in messages)):
+            covered.add("copilot-auto")
+        for source, rows in calls.items():
+            records.extend(row for row in rows if row[0] not in covered)
+            for model, totals in call_totals[source].items():
+                if model in covered:
+                    continue
+                covered.add(model)
+                # Advance raw counters so a later summary cannot rebook these calls.
+                prior = previous.setdefault(model, {})
+                unconfirmed.add(model)
+                for field, value in totals.items():
+                    prior[field] = prior.get(field, 0) + value
+        for model, metrics, timestamp in messages:
+            if model not in covered:
+                records.append((model, metrics, timestamp))
+                prior = previous.setdefault(model, {})
+                unconfirmed.add(model)
+                prior["outputTokens"] = prior.get("outputTokens", 0) + metrics["outputTokens"]
+
     for event in events:
         current_model = copilot_legacy_model(event, current_model)
         kind = event.get("type")
@@ -9561,27 +9585,14 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
             for field in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"):
                 totals[field] = totals.get(field, 0) + (nonnegative_int(usage.get(field)) or 0)
         elif kind == "session.shutdown":
-            # Advance the raw shutdown baseline even when calls supply this run:
-            # a later cumulative shutdown must not book those calls again.
             deltas = copilot_shutdown_deltas(data.get("modelMetrics"), previous, unconfirmed)
-            chosen = next((source for source, values in calls.items() if values), None)
-            if chosen:
-                for model, totals in call_totals[chosen].items():
-                    if model not in deltas:
-                        # Missing shutdown metrics still need a baseline for counted calls.
-                        prior = previous.setdefault(model, {})
-                        unconfirmed.add(model)
-                        for field, value in totals.items():
-                            prior[field] = prior.get(field, 0) + value
-            shutdowns = [(model, copilot_usage_metrics(
-                delta, previous[model]["cacheReadTokens"] <= previous[model]["inputTokens"]), when)
-                         for model, delta in deltas.items()]
-            if not chosen and not shutdowns:
-                for model, metrics, _when in messages:
-                    prior = previous.setdefault(model, {})
-                    unconfirmed.add(model)
-                    prior["outputTokens"] = prior.get("outputTokens", 0) + metrics["outputTokens"]
-            records.extend(calls["assistant.usage"] or calls["model.model_call_success"] or shutdowns or messages)
+            for model, delta in deltas.items():
+                metrics = copilot_usage_metrics(
+                    delta, previous[model]["cacheReadTokens"] <= previous[model]["inputTokens"])
+                if any(metrics.values()):
+                    records.append((model, metrics, when))
+            # Even an unchanged summary covers the model.
+            append_fallbacks(set(deltas))
             for values in calls.values():
                 values.clear()
             for totals in call_totals.values():
@@ -9591,7 +9602,7 @@ def copilot_usage_records(events: Iterable[Dict[str, Any]]) -> List[Any]:
             output = nonnegative_int(data.get("outputTokens")) or 0
             if output > 0 and current_model:
                 messages.append((current_model, {"outputTokens": output}, when))
-    records.extend(calls["assistant.usage"] or calls["model.model_call_success"] or messages)
+    append_fallbacks(set())
     return records
 
 
