@@ -688,6 +688,9 @@ def collect_candidates(home: Path, launcher_dirs, runtime_homes, env: Mapping[st
                         else:
                             commands[-1].append(token)
                     for command in commands:
+                        # `exec env VAR=… cli` is the form `agentcat profile add` writes.
+                        if command[:2] == ["exec", "env"]:
+                            command = command[1:]
                         if command and command[0] in ("export", "env"):
                             command = command[1:]
                         for token in command:
@@ -725,6 +728,8 @@ def collect_candidates(home: Path, launcher_dirs, runtime_homes, env: Mapping[st
                 inner_tokens = list(inner)
             except ValueError:
                 continue
+            if inner_tokens[:2] == ["exec", "env"]:
+                inner_tokens = inner_tokens[1:]
             if inner_tokens and inner_tokens[0] in ("export", "env"):
                 inner_tokens = inner_tokens[1:]
             for token in inner_tokens:
