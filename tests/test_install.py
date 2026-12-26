@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import re
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -268,6 +269,15 @@ class AgentCatInstallTests(unittest.TestCase):
             mocked_os.setsid.assert_not_called()
             run_install.assert_called_once()
 
+    def test_linux_daemon_pattern_escapes_home_path(self) -> None:
+        for home_name in ("user+name", "user(name"):
+            with self.subTest(home_name=home_name):
+                bin_path = Path("/home") / home_name / ".local" / "bin" / "agentcat"
+                with mock.patch.object(install, "BIN_PATH", bin_path):
+                    pattern = install.linux_daemon_pattern()
+                self.assertIsNotNone(re.fullmatch(pattern, f"{bin_path} daemon"))
+                self.assertIsNone(re.fullmatch(pattern, f"{bin_path} daemon".replace(".local", "Xlocal")))
+
     def test_load_launch_agent_on_linux_replaces_daemon_without_launchctl(self) -> None:
         calls: list[list[str]] = []
 
@@ -285,7 +295,7 @@ class AgentCatInstallTests(unittest.TestCase):
         ):
             install.load_launch_agent()
 
-        pattern = f"{bin_path} daemon"
+        pattern = f"{re.escape(str(bin_path))} daemon"
         daemon_calls = [command for command in calls if command[0] != "systemctl"]
         self.assertEqual(daemon_calls[:2], [["pkill", "-f", pattern], ["pgrep", "-f", pattern]])
         self.assertNotIn(["systemctl", "--user", "start", "agentcatd.service"], calls)
