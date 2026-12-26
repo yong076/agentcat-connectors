@@ -374,6 +374,28 @@ class CopilotTests(unittest.TestCase):
         self.assertTrue(parsed["subscribed"])
         self.assertEqual([(w["label"], w["usedPercent"], w["remainingCount"]) for w in parsed["windows"]], [("Premium", 60.0, 120.0)])
 
+    def test_seat_without_premium_requests_still_has_one_headline_window(self):
+        # Shape seen on a seat that reports only chat and completions: neither
+        # was marked primary, so the account showed no quota at all.
+        parsed = cli_probe.parse_copilot_user({"access_type_sku": "free_limited_copilot", "quota_snapshots": {
+            "chat": {"entitlement": 50, "remaining": 0},
+            "completions": {"entitlement": 2000, "remaining": 2000}}})
+        self.assertEqual([(w["id"], w["primary"]) for w in parsed["windows"]],
+                         [("copilot:chat", True), ("copilot:completions", False)])
+
+    def test_premium_requests_lead_when_the_credit_counter_is_a_placeholder(self):
+        parsed = cli_probe.parse_copilot_user({"access_type_sku": "copilot_pro", "quota_snapshots": {
+            "ai_credits": {"entitlement": 0, "remaining": 0},
+            "premium_interactions": {"entitlement": 300, "remaining": 120},
+            "chat": {"entitlement": 50, "remaining": 0}}})
+        self.assertEqual([w["id"] for w in parsed["windows"] if w["primary"]], ["copilot:premium_interactions"])
+
+    def test_credit_counter_leads_when_it_reports_a_balance(self):
+        parsed = cli_probe.parse_copilot_user({"access_type_sku": "copilot_pro", "quota_snapshots": {
+            "ai_credits": {"entitlement": 1500, "remaining": 1200},
+            "premium_interactions": {"entitlement": 300, "remaining": 0}}})
+        self.assertEqual([w["id"] for w in parsed["windows"] if w["primary"]], ["copilot:ai_credits"])
+
     def test_no_access_is_not_subscribed(self):
         parsed = cli_probe.parse_copilot_user({"access_type_sku": "no_access", "can_signup_for_limited": True})
         self.assertFalse(parsed["subscribed"])
