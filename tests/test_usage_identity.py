@@ -253,6 +253,17 @@ class ReviewCounterexampleTests(UsageIdentityCase):
         line["message"]["model"] = "private/customer.json"
         self.assertEqual(self.records("claude", self.write("a.jsonl", [line]), "m")[0]["model"], "unknown")
 
+    def test_rebuilt_total_outranks_a_copy_with_no_baseline(self) -> None:
+        full = self.write("full.jsonl", [META, token_count(1, last=10), token_count(2, total=100)])
+        tail = self.write("tail.jsonl", [META, token_count(2, total=100)])
+        self.assertEqual(self.total("codex", full, tail), 100)
+
+    def test_line_uuid_picks_the_request_when_the_message_id_is_shared(self) -> None:
+        lines = [dict(claude_line(request="r1"), uuid="u1"), dict(claude_line(request="r2"), uuid="u2"),
+                 dict(claude_line(request=None, output=150), uuid="u1")]
+        path = self.write("a.jsonl", lines)
+        self.assertEqual(self.total("claude", path), CLAUDE_TOTAL * 2 + 100)
+
     def test_codex_identity_is_reported_as_derived(self) -> None:
         path = self.write("a.jsonl", codex_lines())
         merged = identity.merge(self.records("codex", path, "laptop"))

@@ -39,7 +39,7 @@ def make_record(
     timestamp: Optional[str],
     model: str,
     tokens: Dict[str, int],
-    anchored: bool = True,
+    anchored: int = 2,
 ) -> Dict[str, Any]:
     """Build one record from raw identifiers, hashing every one of them.
 
@@ -48,7 +48,9 @@ def make_record(
     what identifies a turn when the provider gives no id. With neither, a copy is
     still recognised by (session, timestamp, model, counts); without session or
     timestamp too, the record is ``unverifiable`` and is never summed.
-    ``anchored`` is False when the counts may include earlier, unseen turns.
+    ``anchored`` says what the counts were measured from: 2 the turn's own
+    counts or an earlier running total, 1 a total rebuilt from turn counts, 0
+    nothing, so they may include earlier, unseen turns.
     """
     counts = {name: max(0, int(tokens.get(name) or 0)) for name in TOKEN_CLASSES}
     model = model if isinstance(model, str) and _MODEL_RE.fullmatch(model) else "unknown"
@@ -75,7 +77,7 @@ def make_record(
         "message": keys[0] if keys else None,
         "aliases": keys[1:],
         "identityBasis": basis,
-        "anchored": bool(anchored),
+        "anchored": int(anchored),
         "timestamp": timestamp,
         "model": model,
         "tokens": counts,
@@ -87,7 +89,7 @@ def _rank(record: Dict[str, Any]):
     # history. Then the larger wins, as in the local Claude reader: a smaller one
     # is an earlier streaming snapshot. The rest makes ties order-independent.
     return (
-        bool(record.get("anchored", True)),
+        record.get("anchored", 2),
         sum(record["tokens"].values()),
         record.get("timestamp") or "",
         record.get("model") or "",
@@ -119,6 +121,28 @@ def _count_once(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         for key in _keys(record):
             claimed.setdefault(key, set()).add(group)
 
+    # Attach to requests, narrowing by every id the record states. A record that
+    # joins one passes its other ids on, so repeat until nothing more attaches.
+    while True:
+        hits = [(record, [claimed[key] for key in _keys(record) if key in claimed]) for record in loose]
+        loose = [record for record, sets in hits if not sets]
+        attached = [(record, sets) for record, sets in hits if sets]
+        if not attached:
+            break
+        learned: Dict[tuple, set] = {}
+        for record, sets in attached:
+            matches = set.intersection(*sets)
+            # Otherwise it is a copy of one of several requests: not counted.
+            if len(matches) != 1:
+                continue
+            group = next(iter(matches))
+            if _rank(record) > _rank(requests[group]):
+                requests[group] = record
+            for key in _keys(record):
+                if key not in claimed:
+                    learned.setdefault(key, set()).add(group)
+        claimed.update(learned)
+
     parent: Dict[tuple, tuple] = {}
 
     def find(key):
@@ -134,19 +158,7 @@ def _count_once(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     components: Dict[tuple, List[Dict[str, Any]]] = {}
     for record in loose:
         components.setdefault(find(_keys(record)[0]), []).append(record)
-
-    alone: List[Dict[str, Any]] = []
-    for members in components.values():
-        hits = {group for record in members for key in _keys(record) for group in claimed.get(key, ())}
-        best = max(members, key=_rank)
-        if not hits:
-            alone.append(best)
-        elif len(hits) == 1:
-            group = hits.pop()
-            if _rank(best) > _rank(requests[group]):
-                requests[group] = best
-        # Several requests share the id: this is a copy of one of them.
-    return list(requests.values()) + alone
+    return list(requests.values()) + [max(members, key=_rank) for members in components.values()]
 
 
 def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:

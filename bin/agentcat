@@ -10326,7 +10326,7 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
                     inherited_tokens = int(inherited["input"]) + int(inherited["output"]) if inherited else 0
                 # A baseline built only from per-turn counts says nothing about
                 # what a lost head held.
-                anchored = saw_total or last_usage is not None
+                anchored = 2 if saw_total or last_usage is not None else 1 if had_baseline else 0
                 saw_total = saw_total or total_usage is not None
                 amounts = _codex_raw_delta_to_class_amounts(delta)
                 if amounts is None:

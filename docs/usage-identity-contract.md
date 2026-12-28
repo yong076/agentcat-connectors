@@ -16,7 +16,7 @@ One provider message or turn. Numbers and SHA-256 identifiers only.
 | `session` | hash of the provider session id |
 | `request` | hash of the provider request id, or `null` |
 | `message`, `aliases` | identities of the message; `message` is `null` if unverifiable |
-| `anchored` | false when the counts may include earlier, unseen turns |
+| `anchored` | 2 measured, 1 from a total rebuilt from turn counts, 0 may include unseen turns |
 | `identityBasis` | `provider_id`, `fingerprint` or `unverifiable` |
 | `timestamp`, `model`, `tokens` | UTC time, model name, five token classes |
 
@@ -33,8 +33,7 @@ are provenance only, so a copied log collapses into one record.
 | Claude with no id at all | session, timestamp, model and counts | `fingerprint` |
 | No id, and no session or timestamp | nothing: reported in coverage, never summed | `unverifiable` |
 
-When records match, one measured from a known baseline (`anchored`) wins over one
-that may include lost history, then the larger token count wins (a smaller one is
+When records match, the higher `anchored` wins, then the larger token count wins (a smaller one is
 an earlier streaming snapshot). The result does not depend on input order.
 
 ## Merge result
