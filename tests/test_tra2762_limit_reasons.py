@@ -134,6 +134,24 @@ class CodexLimitReasonTests(LimitReasonTestCase):
         self.assertEqual(limits["reason"], "not_applicable")
 
 
+class ProbeMergeTests(LimitReasonTestCase):
+    def merged_reason(self, probe_reason):
+        def row(reason):
+            return {"id": "codex:a", "providerID": "codex", "limits": {"reason": reason, "quotas": []}}
+        with patch.object(agentcat, "codex_provider_instances_with_completeness",
+                          return_value=([row("not_applicable")], True)), \
+                patch.object(agentcat, "cli_probe_provider_instances", return_value=[row(probe_reason)]), \
+                patch.object(agentcat, "orca_claude_provider_instances", return_value=[]):
+            rows, _complete = agentcat.provider_instances_snapshot_with_completeness({})
+        return [r["limits"]["reason"] for r in rows]
+
+    def test_an_empty_probe_keeps_the_no_quota_answer(self):
+        self.assertEqual(self.merged_reason("usage_unavailable"), ["not_applicable"])
+
+    def test_an_ended_login_still_wins(self):
+        self.assertEqual(self.merged_reason("cli_login_expired"), ["cli_login_expired"])
+
+
 class GeminiLimitReasonTests(LimitReasonTestCase):
     def write_settings(self, selected_type):
         path = self.home / ".gemini" / "settings.json"

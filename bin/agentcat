@@ -5949,6 +5949,10 @@ def provider_instances_snapshot_with_completeness(
         ended = row["limits"].get("reason") in ("unauthorized", "cli_login_expired")
         if other is not None and strength(other) > strength(row) and (strength(other)[0] or not ended):
             row.update(limits=other["limits"], status="connected", tracked=True)
+        elif (other is not None and row["limits"].get("reason") == "usage_unavailable" and not strength(row)[1]
+                and (other.get("limits") or {}).get("reason") == "not_applicable"):
+            # "This account has no quota" explains an empty answer (TRA-2762).
+            row.update(limits=other["limits"], status="connected", tracked=True)
     probed_ids = {row["id"] for row in probed}
     rows = [row for row in rows if row.get("providerID") not in probed_providers and row["id"] not in probed_ids]
     complete_providers -= probed_providers
