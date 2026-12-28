@@ -16346,6 +16346,10 @@ def run_cli_probes() -> Dict[str, Any]:
                 verified = home_signatures.account_key(provider, row.get("accountID") or row.get("email"))
                 if verified:
                     seen_accounts.add(verified)
+            elif not (row.get("email") or row.get("accountID") or candidate.get("_explicit") or candidate["launchers"]):
+                # A folder found by the scan that no account ever signed in to is
+                # not an account whose login ended.
+                continue
             yield row
     codex_rows.extend(probe_homes("codex", lambda home: cli_probe.probe_codex_home(home, CodexAppServer)))
     # Orca keeps its own copy of a local login; one account is one row.

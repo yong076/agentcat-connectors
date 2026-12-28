@@ -248,6 +248,27 @@ class AutoHomeDiscoveryTests(HomeDiscoveryTestCase):
         (gone,) = self.run_probes(claude=signed_out, orca=lambda *_: payload).values()
         self.assertEqual((gone["limits"]["quotas"], gone["limits"]["reason"]), ([], "cli_login_expired"))
 
+    def test_a_folder_nobody_signed_in_to_is_not_an_account(self):
+        nobody = {"status": "error", "reason": "cli_login_expired", "email": None, "accountID": None}
+        default, found, adopted = (agentcat.HOME / name for name in (".claude", ".claude-2", ".claude-3"))
+        for home, session in ((default, UUID_A), (found, UUID_B), (adopted, UUID_C)):
+            self._claude_journal(home, session)
+            (home / ".claude.json").write_text('{"userID": "u"}')
+        self._adopt("claude", adopted)
+        probed = []
+        def signed_out(home, *_, **__):
+            probed.append(home.name)
+            return {**self.probe_row("claude", home, "none"), **nobody, "windows": []}
+        rows = self.run_probes(claude=signed_out)
+        self.assertEqual(sorted(probed), [".claude", ".claude-2", ".claude-3"])
+        # The default home and the one the user added still say that a login is missing.
+        shown = {row["homeKey"] for row in agentcat.read_json(agentcat.CLI_PROBE_CACHE)["results"]}
+        self.assertEqual(shown, {agentcat.cli_probe.home_key(home) for home in (default, adopted)})
+        self.assertEqual({row["limits"]["reason"] for row in rows.values()}, {"cli_login_expired"})
+        # Once somebody signs in there, it is an account like any other.
+        self.run_probes(claude=lambda home, *_, **__: self.probe_row("claude", home, home.name))
+        self.assertEqual(len(agentcat.read_json(agentcat.CLI_PROBE_CACHE)["results"]), 3)
+
     def test_copilot_accounts_stay_when_gh_does_not_answer(self):
         rows = [{**self.probe_row("copilot", Path("gh") / name, name)} for name in ("one", "two")]
         self.assertEqual(len(self.run_probes(copilot=lambda: rows)), 2)
