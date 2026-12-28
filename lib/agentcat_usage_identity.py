@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Dict, Iterable, List, Optional
 
 SCHEMA = "agentcat.usage-identity/v1"
 TOKEN_CLASSES = ("input", "output", "cacheRead", "cacheWrite5m", "cacheWrite1h")
+# A model name is the only free text in a record. Anything that could be a path
+# or a sentence is dropped.
+_MODEL_RE = re.compile(r"[A-Za-z0-9<][A-Za-z0-9._:<>\[\]-]{0,63}(/[A-Za-z0-9._:-]{1,63})?")
 
 
 def opaque(kind: str, *parts: Any) -> str:
@@ -29,32 +33,43 @@ def make_record(
     source: str,
     machine: str,
     session: Optional[str],
-    message: Optional[str],
+    ids: Iterable[str] = (),
+    event: Optional[List[Any]] = None,
     timestamp: Optional[str],
     model: str,
     tokens: Dict[str, int],
+    anchored: bool = True,
 ) -> Dict[str, Any]:
     """Build one record from raw identifiers, hashing every one of them.
 
-    ``message`` is the provider's own id when it has one. Without it, a copy is
-    still recognised by (session, timestamp, model, counts). Without session or
+    ``ids`` are the provider's own message ids, preferred first. ``event`` is
+    what identifies a turn when the provider gives no id. With neither, a copy is
+    still recognised by (session, timestamp, model, counts); without session or
     timestamp too, the record is ``unverifiable`` and is never summed.
+    ``anchored`` is False when the counts may include earlier, unseen turns.
     """
     counts = {name: max(0, int(tokens.get(name) or 0)) for name in TOKEN_CLASSES}
-    if message:
-        basis, key = "provider_id", opaque("message", provider, message)
-    elif session and timestamp:
-        basis, key = "fingerprint", opaque("fingerprint", provider, session, timestamp, model, counts)
-    else:
-        basis, key = "unverifiable", None
+    model = model if isinstance(model, str) and _MODEL_RE.fullmatch(model) else "unknown"
+    keys = [opaque("message", provider, value) for value in ids if value]
+    basis = "provider_id"
+    if not keys:
+        basis = "fingerprint"
+        if event is not None:
+            keys = [opaque("event", provider, event)]
+        elif session and timestamp:
+            keys = [opaque("fingerprint", provider, session, timestamp, model, counts)]
+        else:
+            basis = "unverifiable"
     return {
         "schema": SCHEMA,
         "provider": provider,
         "source": source,
         "machine": opaque("machine", machine),
         "session": opaque("session", provider, session) if session else None,
-        "message": key,
+        "message": keys[0] if keys else None,
+        "aliases": keys[1:],
         "identityBasis": basis,
+        "anchored": bool(anchored),
         "timestamp": timestamp,
         "model": model,
         "tokens": counts,
@@ -62,9 +77,11 @@ def make_record(
 
 
 def _rank(record: Dict[str, Any]):
-    # The larger count wins, as in the local Claude reader: a smaller one is an
-    # earlier streaming snapshot. The rest only makes ties order-independent.
+    # A count measured from a known baseline beats one that may carry lost
+    # history. Then the larger wins, as in the local Claude reader: a smaller one
+    # is an earlier streaming snapshot. The rest makes ties order-independent.
     return (
+        bool(record.get("anchored", True)),
         sum(record["tokens"].values()),
         record.get("timestamp") or "",
         record.get("model") or "",
@@ -78,7 +95,10 @@ def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     The result states what was read (``coverage``). ``billedAmount`` is always
     null: local logs measure tokens, not invoices.
     """
-    chosen: Dict[tuple, Dict[str, Any]] = {}
+    groups: Dict[int, Dict[str, Any]] = {}  # group id -> the record that counts
+    members: Dict[int, set] = {}
+    owner: Dict[tuple, int] = {}
+    bases = {"provider_id": 0, "fingerprint": 0, "unverifiable": 0}
     seen_on: Dict[str, Dict[str, set]] = {}
     read = duplicates = unverifiable = 0
     for record in records:
@@ -90,21 +110,29 @@ def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         scope["sources"].add(record["source"])
         if record.get("timestamp"):
             scope["times"].add(record["timestamp"])
+        bases[record["identityBasis"]] += 1
         if not record.get("message"):
             unverifiable += 1
             continue
-        key = (record["provider"], record["message"])
-        previous = chosen.get(key)
-        if previous is None:
-            chosen[key] = record
-            continue
-        duplicates += 1
-        if _rank(record) > _rank(previous):
-            chosen[key] = record
+        keys = {(record["provider"], key) for key in [record["message"], *record.get("aliases", [])]}
+        hits = sorted({owner[key] for key in keys if key in owner})
+        group = hits[0] if hits else read
+        best = record
+        # One record can carry both ids of two groups seen separately: join them.
+        for other in hits:
+            previous = groups.pop(other)
+            keys |= members.pop(other)
+            if _rank(previous) > _rank(best):
+                best = previous
+        duplicates += 1 if hits else 0
+        duplicates += max(0, len(hits) - 1)
+        groups[group], members[group] = best, keys
+        for key in keys:
+            owner[key] = group
 
     totals = {name: 0 for name in TOKEN_CLASSES}
     providers: Dict[str, int] = {}
-    for record in chosen.values():
+    for record in groups.values():
         for name in TOKEN_CLASSES:
             totals[name] += record["tokens"][name]
         providers[record["provider"]] = providers.get(record["provider"], 0) + sum(record["tokens"].values())
@@ -128,7 +156,8 @@ def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "coverage": {
             "machines": machines,
             "recordsRead": read,
-            "recordsCounted": len(chosen),
+            "recordsCounted": len(groups),
+            "identityBasis": bases,
             "duplicatesRemoved": duplicates,
             "unverifiableExcluded": unverifiable,
         },

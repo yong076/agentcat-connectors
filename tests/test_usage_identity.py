@@ -164,6 +164,79 @@ class CrossDeviceTests(UsageIdentityCase):
             self.records("gemini", self.write("a.jsonl", []), "laptop")
 
 
+def token_count(second, total=None, last=None, when=None):
+    def usage(value):
+        return {"input_tokens": value, "cached_input_tokens": 0, "output_tokens": 0}
+
+    info = {}
+    if total is not None:
+        info["total_token_usage"] = usage(total)
+    if last is not None:
+        info["last_token_usage"] = usage(last)
+    return {"timestamp": when or f"2026-12-28T01:00:0{second}Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": info}}
+
+
+META = {"type": "session_meta", "payload": {"id": SESSION}}
+
+
+class ReviewCounterexampleTests(UsageIdentityCase):
+    def total(self, provider, *paths):
+        records = []
+        for index, path in enumerate(paths):
+            records += self.records(provider, path, f"machine-{index}")
+        return identity.merge(records)["tokens"]["total"]
+
+    def test_copy_under_another_uuid_keeps_the_session_it_states(self) -> None:
+        one = self.write(f"rollout-{SESSION}.jsonl", codex_lines())
+        two = self.write(f"rollout-{OTHER}.jsonl", codex_lines())
+        self.assertEqual(self.total("codex", one, two), CODEX_TOTAL)
+
+    def test_copy_that_lost_its_head_does_not_restore_the_running_total(self) -> None:
+        full = self.write("full.jsonl", [META, token_count(1, total=100), token_count(2, total=200)])
+        tail = self.write("tail.jsonl", [META, token_count(2, total=200)])
+        self.assertEqual(self.total("codex", full, tail), 200)
+        self.assertEqual(self.total("codex", tail, full), 200)
+
+    def test_fork_that_starts_its_counter_at_zero_keeps_its_first_turn(self) -> None:
+        meta = {"type": "session_meta", "payload": {"id": SESSION, "forked_from_id": OTHER}}
+        path = self.write("fork.jsonl", [meta, token_count(1, total=0), token_count(2, total=1200)])
+        self.assertEqual(self.total("codex", path), 1200)
+
+    def test_turns_without_a_running_total_are_not_folded_together(self) -> None:
+        meta = {"type": "session_meta", "payload": {"id": SESSION, "forked_from_id": OTHER}}
+        stamp = "2026-12-28T01:00:00Z"
+        lines = [meta] + [token_count(0, last=value, when=stamp) for value in (10, 20, 20)]
+        path = self.write("a.jsonl", lines)
+        self.assertEqual(self.total("codex", path, self.write("b.jsonl", lines)), 50)
+
+    def test_claude_lines_with_only_a_uuid_stay_distinct(self) -> None:
+        lines = [dict(claude_line(request=None, message=None), uuid=value) for value in ("u1", "u2")]
+        path = self.write("a.jsonl", lines)
+        self.assertEqual(self.total("claude", path, self.write("b.jsonl", lines)), 2 * CLAUDE_TOTAL)
+
+    def test_request_id_present_in_only_one_copy_still_matches(self) -> None:
+        bare = self.write("a.jsonl", [claude_line(request=None)])
+        full = self.write("b.jsonl", [claude_line()])
+        other = self.write("c.jsonl", [claude_line(message=None)])
+        self.assertEqual(self.total("claude", bare, full), CLAUDE_TOTAL)
+        self.assertEqual(self.total("claude", bare, other, full), CLAUDE_TOTAL)
+        records = [self.records("claude", path, "m") for path in (bare, other, full)]
+        merged = identity.merge(records[0] + records[1] + records[2])
+        self.assertEqual((merged["coverage"]["recordsCounted"], merged["coverage"]["duplicatesRemoved"]), (1, 2))
+
+    def test_a_path_in_the_model_field_does_not_leave_the_record(self) -> None:
+        line = claude_line()
+        line["message"]["model"] = "/Users/private/model"
+        record = self.records("claude", self.write("a.jsonl", [line]), "laptop")[0]
+        self.assertEqual(record["model"], "unknown")
+
+    def test_codex_identity_is_reported_as_derived(self) -> None:
+        path = self.write("a.jsonl", codex_lines())
+        merged = identity.merge(self.records("codex", path, "laptop"))
+        self.assertEqual(merged["coverage"]["identityBasis"], {"provider_id": 0, "fingerprint": 3, "unverifiable": 0})
+
+
 class LocalScanCopyTests(UsageIdentityCase):
     """The dedupe that already exists inside one machine, on the same fixtures."""
 

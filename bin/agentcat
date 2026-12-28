@@ -10246,6 +10246,17 @@ def codex_session_token_raw_delta(
 CODEX_SESSION_FILES_MAX = 60000
 
 
+def _claude_identity_ids(obj: Dict[str, Any]) -> List[str]:
+    """Every id a Claude usage line states; a copy may state only some of them."""
+    ids = [f"{name}:{value}" for name, value in (
+        ("request", obj.get("requestId") or obj.get("request_id")),
+        ("message", (obj.get("message") or {}).get("id")),
+    ) if isinstance(value, str) and value]
+    if not ids and isinstance(obj.get("uuid"), str) and obj["uuid"]:
+        ids = [f"uuid:{obj['uuid']}"]
+    return ids
+
+
 def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict[str, Any]]:
     """Cross-device records for one Claude journal or Codex rollout (TRA-189).
 
@@ -10255,10 +10266,12 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
     if provider not in ("claude", "codex"):
         raise ValueError(f"no usage identity reader for {provider!r}")
     records: List[Dict[str, Any]] = []
-    session = _session_identity(path)
+    session: Optional[str] = None
     model, forked = "unknown", False
     counted = raw = None
     divergent = False
+    inherited_tokens: Optional[int] = None
+    repeats: Dict[str, int] = {}
     with path.open("rb") as fh:
         for raw_line in fh:
             if not raw_line.endswith(b"\n"):
@@ -10279,8 +10292,8 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
                 # file, so the session must not be part of a message identity.
                 records.append(usage_identity.make_record(
                     provider=provider, source="claude-journal", machine=machine,
-                    session=str(obj.get("sessionId") or "").lower() or session,
-                    message=rec.get("dedupeKey"), timestamp=timestamp, model=rec["model"],
+                    session=str(obj.get("sessionId") or "").lower() or _session_identity(path),
+                    ids=_claude_identity_ids(obj), timestamp=timestamp, model=rec["model"],
                     tokens={"input": rec["input"], "output": rec["output"], "cacheRead": rec["cache_read"],
                             "cacheWrite5m": rec["cache_write_5m"], "cacheWrite1h": rec["cache_write_1h"]},
                 ))
@@ -10291,28 +10304,43 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
             if obj.get("type") == "turn_context":
                 model = normalized_model_name(payload.get("model")) or model
             elif obj.get("type") == "session_meta":
+                # The first one is this session; a fork embeds its parent's after it.
                 session = session or str(payload.get("id") or "").lower() or None
                 forked = forked or bool(payload.get("forked_from_id"))
             elif obj.get("type") == "event_msg" and payload.get("type") == "token_count":
                 info = payload.get("info")
                 if not isinstance(info, dict):
                     continue
-                delta, counted, raw, divergent, _ = codex_session_token_raw_delta(
-                    info, counted, raw, divergent, forked)
+                # Same fork bookkeeping as codex_sessions_snapshot.
+                had_baseline = raw is not None
+                total_usage = _codex_usage_raw_totals(info.get("total_token_usage"))
+                last_usage = _codex_usage_raw_totals(info.get("last_token_usage"))
+                delta, counted, raw, divergent, inherited = codex_session_token_raw_delta(
+                    info, counted, raw, divergent, forked and inherited_tokens != 0)
+                if forked and inherited_tokens is None and not had_baseline and \
+                        _codex_states_counts(info.get("total_token_usage")):
+                    inherited_tokens = int(inherited["input"]) + int(inherited["output"]) if inherited else 0
                 amounts = _codex_raw_delta_to_class_amounts(delta)
                 if amounts is None:
                     continue
-                # Codex events carry no id. Session + time + running total is
-                # the same in every copy of a rollout.
-                message = None
-                if session and timestamp:
-                    message = json.dumps([session, timestamp, raw], sort_keys=True)
+                # Codex events carry no id. Use only what the line itself says, so
+                # a copy that lost its head builds the same identity. Without a
+                # running total, equal turns are told apart by their order.
+                meta_session = session or _session_identity(path)
+                event = None
+                if meta_session and timestamp:
+                    event = [meta_session, timestamp, total_usage, None if total_usage else last_usage]
+                    if total_usage is None:
+                        seen = json.dumps(event, sort_keys=True)
+                        repeats[seen] = repeats.get(seen, 0) + 1
+                        event.append(repeats[seen])
                 records.append(usage_identity.make_record(
                     provider=provider, source="codex-rollout", machine=machine,
-                    session=session, message=message, timestamp=timestamp,
+                    session=meta_session, event=event, timestamp=timestamp,
                     model=model if model != "unknown" else normalized_model_name(info.get("model")) or "unknown",
                     tokens={"input": amounts["inputTokens"], "output": amounts["outputTokens"],
                             "cacheRead": amounts["cacheReadInputTokens"]},
+                    anchored=had_baseline or last_usage is not None,
                 ))
     return records
 
