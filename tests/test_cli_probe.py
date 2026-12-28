@@ -7,7 +7,7 @@ import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "lib"))
@@ -332,12 +332,32 @@ class LastGoodTests(unittest.TestCase):
         again = cli_probe.keep_last_good(self._failed(), kept, self.NOW + 300)
         self.assertEqual(again["fetchedAt"], self.NOW - 3600)
 
+    def test_a_half_written_login_file_is_not_a_sign_out(self):
+        def fail(*_args, **_kwargs):
+            raise subprocess.TimeoutExpired("cli", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            codex, claude = Path(tmp) / ".codex-2", Path(tmp) / ".claude-2"
+            codex.mkdir(), claude.mkdir()
+            checks = (
+                (codex / "auth.json", "codex", lambda: cli_probe.probe_codex_home(codex, lambda _home: Mock(start=fail))),
+                (claude / ".claude.json", "claude", lambda: cli_probe.probe_claude_home(
+                    claude, Path(tmp) / ".claude", "claude", run=fail)),
+            )
+            for path, provider, probe in checks:
+                for text, kept in (('{"tokens": {"acc', True), ("{}", False), (None, False)):
+                    with self.subTest(provider=provider, text=text):
+                        path.write_text(text) if text is not None else path.unlink()
+                        row = probe()
+                        good = self._good(provider=provider, homeKey=row["homeKey"])
+                        result = cli_probe.keep_last_good(row, good, self.NOW)
+                        self.assertEqual(result["status"], "ok" if kept else "error")
+
     def test_nothing_is_kept_when_the_answer_is_known_or_too_old(self):
         for name, failed, previous in (
             ("login ended", self._failed(reason="cli_login_expired"), self._good()),
             ("another account", self._failed(accountID="u-2"), self._good()),
             ("another home", self._failed(homeKey="b" * 16), self._good()),
-            ("signed out", self._failed(reason="usage_unparsed", email=None, accountID=None), self._good()),
+            ("signed out", self._failed(reason="usage_unparsed", email=None, accountID=None, signedOut=True), self._good()),
             ("a day old", self._failed(), self._good(fetchedAt=self.NOW - 86401)),
             ("from the future", self._failed(), self._good(fetchedAt=self.NOW + 60)),
             ("all windows reset", self._failed(), self._good(windows=[{"id": "claude:5h", "resetsAt": self.NOW - 1}])),

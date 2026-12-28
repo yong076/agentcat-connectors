@@ -173,12 +173,29 @@ def _claude_account_config(home: Path, default_home: Path) -> Path:
     return standard if home == Path(default_home) and standard.is_file() else home / ".claude.json"
 
 
+def _signed_out(path: Path, identity: Callable[[Any], Any]) -> bool:
+    """The login file is gone, or it was read in full and names nobody.
+
+    A file that is locked or half written says nothing about the login."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return not identity(raw)
+
+
 def claude_identity(home: Path, default_home: Path) -> Dict[str, Optional[str]]:
     config = _claude_account_config(home, default_home)
     try:
         raw = json.loads(config.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"email": None, "accountID": None}
+    return _claude_identity_from(raw)
+
+
+def _claude_identity_from(raw: Any) -> Dict[str, Optional[str]]:
     account = raw.get("oauthAccount") if isinstance(raw, dict) else None
     if not isinstance(account, dict):
         return {"email": None, "accountID": None}
@@ -218,12 +235,8 @@ def keep_last_good(row: Dict[str, Any], previous: Any, now: Optional[float] = No
         return row
     if any(row.get(k) and previous.get(k) and row[k] != previous[k] for k in ("accountID", "email")):
         return row
-    # These two are read from the home's own files, whatever the check did. A
-    # home that was reached and names nobody any more was signed out.
-    if (row.get("provider") in ("claude", "codex") and row["reason"] != "home_scan_incomplete"
-            and not (row.get("accountID") or row.get("email"))
-            and (previous.get("accountID") or previous.get("email"))):
-        return row
+    if row.get("signedOut") and (previous.get("accountID") or previous.get("email")):
+        return row  # The home's own login file names nobody any more.
     now = time.time() if now is None else now
     fetched = previous.get("fetchedAt")
     if not isinstance(fetched, (int, float)) or not 0 <= now - fetched <= LAST_GOOD_MAX_AGE_SECONDS:
@@ -359,6 +372,9 @@ def probe_claude_home(
     token_reader: Optional[Callable[[Path, Path], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     identity = claude_identity(home, default_home)
+    if not any(identity.values()) and _signed_out(
+            _claude_account_config(home, default_home), lambda raw: any(_claude_identity_from(raw).values())):
+        identity["signedOut"] = True
     billing_mode = claude_api_billing_mode(home)
     if billing_mode:
         return _result("claude", home, status="not_configured", reason="api_billing",
@@ -454,7 +470,7 @@ def probe_codex_home(home: Path, server_factory: Callable[[Path], Any]) -> Dict[
         usage = server.usage() or {}
     except Exception as exc:  # the app-server raises its own error type
         reason = "unauthorized" if "401" in str(exc) or "unauthorized" in str(exc).lower() else "cli_failed"
-        return _result("codex", home, status="error", reason=reason, accountID=codex_account_id(home))
+        return _result("codex", home, status="error", reason=reason, **_codex_login(home))
     finally:
         try:
             server.close()
@@ -484,7 +500,7 @@ def probe_codex_home(home: Path, server_factory: Callable[[Path], Any]) -> Dict[
         "codex",
         home,
         email=_email(account.get("email")),
-        accountID=codex_account_id(home),
+        **_codex_login(home),
         plan=account.get("planType"),
         windows=windows,
         rateLimitReached=bool(usage.get("rateLimitReachedType")),
@@ -781,6 +797,17 @@ def codex_account_id(home: Path) -> Optional[str]:
         raw = json.loads((Path(home) / "auth.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return _codex_account_id_from(raw)
+
+
+def _codex_login(home: Path) -> Dict[str, Any]:
+    account_id = codex_account_id(home)
+    if account_id or not _signed_out(Path(home) / "auth.json", _codex_account_id_from):
+        return {"accountID": account_id}
+    return {"accountID": None, "signedOut": True}
+
+
+def _codex_account_id_from(raw: Any) -> Optional[str]:
     if not isinstance(raw, dict):
         return None
     tokens = raw.get("tokens") if isinstance(raw.get("tokens"), dict) else {}
