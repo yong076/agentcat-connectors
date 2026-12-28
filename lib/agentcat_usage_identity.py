@@ -88,9 +88,11 @@ def _rank(record: Dict[str, Any]):
     # A count measured from a known baseline beats one that may carry lost
     # history. Then the larger wins, as in the local Claude reader: a smaller one
     # is an earlier streaming snapshot. The rest makes ties order-independent.
+    # Between two rebuilt totals the smaller count wins: it saw more history.
+    anchored, total = record.get("anchored", 2), sum(record["tokens"].values())
     return (
-        record.get("anchored", 2),
-        sum(record["tokens"].values()),
+        anchored,
+        -total if anchored == 1 else total,
         record.get("timestamp") or "",
         record.get("model") or "",
         json.dumps(record, sort_keys=True),
@@ -132,15 +134,15 @@ def _count_once(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         learned: Dict[tuple, set] = {}
         for record, sets in attached:
             matches = set.intersection(*sets)
-            # Otherwise it is a copy of one of several requests: not counted.
-            if len(matches) != 1:
-                continue
-            group = next(iter(matches))
-            if _rank(record) > _rank(requests[group]):
-                requests[group] = record
+            # With several candidates it is a copy of one of them: not counted,
+            # but its other ids still lead to them.
+            if len(matches) == 1:
+                group = next(iter(matches))
+                if _rank(record) > _rank(requests[group]):
+                    requests[group] = record
             for key in _keys(record):
                 if key not in claimed:
-                    learned.setdefault(key, set()).add(group)
+                    learned.setdefault(key, set()).update(matches or set.union(*sets))
         claimed.update(learned)
 
     parent: Dict[tuple, tuple] = {}

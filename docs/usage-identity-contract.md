@@ -33,7 +33,8 @@ are provenance only, so a copied log collapses into one record.
 | Claude with no id at all | session, timestamp, model and counts | `fingerprint` |
 | No id, and no session or timestamp | nothing: reported in coverage, never summed | `unverifiable` |
 
-When records match, the higher `anchored` wins, then the larger token count wins (a smaller one is
+When records match, the higher `anchored` wins (between two rebuilt totals the
+smaller count, which saw more history), then the larger token count wins (a smaller one is
 an earlier streaming snapshot). The result does not depend on input order.
 
 ## Merge result

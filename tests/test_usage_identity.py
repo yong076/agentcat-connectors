@@ -264,6 +264,19 @@ class ReviewCounterexampleTests(UsageIdentityCase):
         path = self.write("a.jsonl", lines)
         self.assertEqual(self.total("claude", path), CLAUDE_TOTAL * 2 + 100)
 
+    def test_of_two_rebuilt_totals_the_one_with_more_history_wins(self) -> None:
+        full = self.write("full.jsonl", [META, token_count(1, last=10), token_count(2, last=20),
+                                         token_count(3, total=100)])
+        tail = self.write("tail.jsonl", [META, token_count(2, last=20), token_count(3, total=100)])
+        self.assertEqual(self.total("codex", full, tail), 100)
+        self.assertEqual(self.total("codex", tail, full), 100)
+
+    def test_ids_of_an_ambiguous_copy_still_lead_to_its_candidates(self) -> None:
+        bare = claude_line(request=None, message=None)
+        lines = [dict(claude_line(request="r1"), uuid="u1"), dict(claude_line(request="r2"), uuid="u2"),
+                 dict(claude_line(request=None), uuid="u3"), dict(bare, uuid="u3")]
+        self.assertEqual(self.total("claude", self.write("a.jsonl", lines)), 2 * CLAUDE_TOTAL)
+
     def test_codex_identity_is_reported_as_derived(self) -> None:
         path = self.write("a.jsonl", codex_lines())
         merged = identity.merge(self.records("codex", path, "laptop"))
