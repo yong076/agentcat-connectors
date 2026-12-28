@@ -136,13 +136,14 @@ class CodexLimitReasonTests(LimitReasonTestCase):
 
 class ProbeMergeTests(LimitReasonTestCase):
     def merged_reason(self, probe_reason):
-        def row(reason):
-            return {"id": "codex:a", "providerID": "codex", "limits": {"reason": reason, "quotas": []}}
+        def row(reason, plan=None):
+            return {"id": "codex:a", "providerID": "codex", "limits": {"reason": reason, "quotas": [], "planType": plan}}
         with patch.object(agentcat, "codex_provider_instances_with_completeness",
                           return_value=([row("not_applicable")], True)), \
-                patch.object(agentcat, "cli_probe_provider_instances", return_value=[row(probe_reason)]), \
+                patch.object(agentcat, "cli_probe_provider_instances", return_value=[row(probe_reason, "plus")]), \
                 patch.object(agentcat, "orca_claude_provider_instances", return_value=[]):
             rows, _complete = agentcat.provider_instances_snapshot_with_completeness({})
+        self.assertEqual([r["limits"].get("planType") for r in rows], ["plus"])
         return [r["limits"]["reason"] for r in rows]
 
     def test_an_empty_probe_keeps_the_no_quota_answer(self):

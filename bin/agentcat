@@ -5952,7 +5952,9 @@ def provider_instances_snapshot_with_completeness(
         elif (other is not None and row["limits"].get("reason") == "usage_unavailable" and not strength(row)[1]
                 and (other.get("limits") or {}).get("reason") == "not_applicable"):
             # "This account has no quota" explains an empty answer (TRA-2762).
-            row.update(limits={**row["limits"], **other["limits"]}, status="connected", tracked=True)
+            # Only the verdict moves; the probe's plan and reset credits stay.
+            row.update(limits={**row["limits"], "status": "not_configured", "reason": "not_applicable"},
+                       status="connected", tracked=True)
     probed_ids = {row["id"] for row in probed}
     rows = [row for row in rows if row.get("providerID") not in probed_providers and row["id"] not in probed_ids]
     complete_providers -= probed_providers
