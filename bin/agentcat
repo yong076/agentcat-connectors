@@ -4488,13 +4488,15 @@ def _codex_credentials_may_be_in_keyring(home: Path) -> bool:
     """With a keyring credential store a missing auth.json is not a sign-out."""
     try:
         lines = (home / "config.toml").read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return False
+    except (OSError, ValueError):
+        return True  # An unreadable config cannot rule the keyring out.
     for line in lines:
         line = line.strip()
         if line.startswith("["):
             break
-        if re.match(r"cli_auth_credentials_store\s*=\s*['\"](keyring|auto)['\"]", line):
+        if re.match(r"['\"]?cli_auth_credentials_store['\"]?\s*=\s*['\"](keyring|auto)['\"]", line):
             return True
     return False
 
@@ -6673,12 +6675,15 @@ def gemini_display_name(model: Any) -> str:
     return names.get(key, key or "Gemini")
 
 
-def read_gemini_auth_type() -> Optional[str]:
-    paths = [
-        HOME / ".gemini" / "settings.json",
-        HOME / ".gemini" / "antigravity-cli" / "settings.json",
-        HOME / ".antigravity" / "settings.json",
-    ]
+def read_gemini_auth_type(own_only: bool = False) -> Optional[str]:
+    """The selected auth type. ``own_only`` answers for Gemini CLI alone: no
+    Antigravity settings, and nothing while one of its own files is half written."""
+    paths = [HOME / ".gemini" / "settings.json"]
+    if not own_only:
+        paths += [
+            HOME / ".gemini" / "antigravity-cli" / "settings.json",
+            HOME / ".antigravity" / "settings.json",
+        ]
     try:
         # A project-local .gemini/settings.json wins, but cwd may have been deleted
         # under the daemon — do not let that raise and freeze the snapshot.
@@ -6688,6 +6693,8 @@ def read_gemini_auth_type() -> Optional[str]:
     for path in paths:
         raw = read_json(path)
         if not isinstance(raw, dict) or raw.get("_agentcat_error"):
+            if own_only and raw is not None:
+                return None
             continue
         security = raw.get("security")
         auth = security.get("auth") if isinstance(security, dict) else None
@@ -7335,11 +7342,7 @@ def fetch_code_assist_quota(access_token: str, project_id: str = "") -> Tuple[Di
 
 def gemini_local_login_reason() -> Optional[str]:
     """Why Gemini has no quota, judged from its local files only (TRA-2762)."""
-    # Antigravity keeps its settings elsewhere; without Gemini CLI's own file
-    # there is nothing to say about a Gemini login.
-    if not (HOME / ".gemini" / "settings.json").exists():
-        return None
-    auth_type = read_gemini_auth_type()
+    auth_type = read_gemini_auth_type(own_only=True)
     if auth_type != "oauth-personal":
         # API-key and Vertex logins have no Code Assist quota.
         return "not_applicable" if auth_type else None
@@ -7358,14 +7361,12 @@ def gemini_live_limits(force: bool = False) -> Dict[str, Any]:
     auth_type = read_gemini_auth_type()
     if auth_type != "oauth-personal":
         return empty_limits(reason=gemini_local_login_reason())
-    login_reason = gemini_local_login_reason()
-    if login_reason:
-        return empty_limits(reason=login_reason)
     project_id = gemini_local_project_id()
     try:
         token = gemini_access_token()
         if not token:
-            return empty_limits()
+            # A file that reads fine by now gives no reason, so a race stays quiet.
+            return empty_limits(reason=gemini_local_login_reason())
         tier_payload, quota_payload = fetch_code_assist_quota(token, project_id)
         limits = gemini_limits_from_quota_response(quota_payload, tier_payload, source=GEMINI_CODE_ASSIST_URL)
         write_live_limits_cache("gemini", limits)

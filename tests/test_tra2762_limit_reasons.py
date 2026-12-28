@@ -38,7 +38,8 @@ class LimitReasonTestCase(unittest.TestCase):
         assert_sandboxed(agentcat, self.home, self.agentcat_home)
         self.env = patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
         self.env.start()
-        os.environ.pop("GOOGLE_GENAI_USE_GCA", None)
+        for name in ("GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI", "GEMINI_API_KEY"):
+            os.environ.pop(name, None)
         self.network = patch.object(
             agentcat.urllib.request,
             "urlopen",
@@ -77,6 +78,13 @@ class CodexLimitReasonTests(LimitReasonTestCase):
     def test_keyring_store_without_auth_file_is_not_a_sign_out(self):
         home = self.codex_home()
         (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
+        self.assertEqual(agentcat.codex_local_login(home), (None, None))
+
+    def test_quoted_keyring_key_or_unreadable_config_is_not_a_sign_out(self):
+        home = self.codex_home()
+        (home / "config.toml").write_text('"cli_auth_credentials_store" = "auto"\n', encoding="utf-8")
+        self.assertEqual(agentcat.codex_local_login(home), (None, None))
+        (home / "config.toml").write_bytes(b"\xff\xfe\x00")
         self.assertEqual(agentcat.codex_local_login(home), (None, None))
 
     def test_default_snapshot_says_a_logged_out_codex_needs_a_login(self):
@@ -146,6 +154,18 @@ class GeminiLimitReasonTests(LimitReasonTestCase):
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}}), encoding="utf-8")
         self.assertIsNone(agentcat.runtime_limits()["gemini"].get("reason"))
+
+    def test_half_written_gemini_settings_do_not_borrow_antigravity_ones(self):
+        self.write_settings("oauth-personal")
+        (self.home / ".gemini" / "settings.json").write_text("", encoding="utf-8")
+        other = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        other.parent.mkdir(parents=True)
+        other.write_text(json.dumps({"selectedAuthType": "oauth-personal"}), encoding="utf-8")
+        self.assertIsNone(agentcat.gemini_local_login_reason())
+
+    def test_api_key_in_the_environment_needs_no_settings_file(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
+            self.assertEqual(agentcat.gemini_local_login_reason(), "not_applicable")
 
     def test_gemini_never_set_up_stays_reasonless(self):
         with patch.object(agentcat, "read_gemini_auth_type", return_value=None):
