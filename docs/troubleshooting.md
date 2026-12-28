@@ -20,6 +20,7 @@ On a device without a service registration, rerun the documented installer.
 | `port_in_use` | Another listener owns the configured port. | Inspect the listener locally; do not terminate an unknown process. Both daemon and doctor accept `AGENTCAT_PORT`; `--port` overrides the daemon default. |
 | `snapshot_stale` | The last observed numbers are old. | Inspect daemon health and logs before trusting quota values. |
 | `keychain_denied` | The existing CLI credential could not be read. | Grant access in macOS Keychain or reopen the provider CLI. Agent Cat never refreshes the CLI's token. |
+| `cli_probe_stale` | The last account check failed or is old; the numbers are from the shown time. | Nothing to do if it clears within ten minutes. Otherwise run that CLI's own usage command once. |
 | `token_missing` / `cli_login_expired` | The provider CLI needs its own login. | Sign in through that official CLI, then wait for the next read. |
 | `permission_denied` | Desktop usage metadata is unreadable. | Review Full Disk Access for the installed connector's interpreter. |
 | `hook_not_installed` / `telemetry_not_configured` | Local collection wiring is absent. | Run explicit `doctor --fix`, which preserves unrelated hooks and creates backups. |

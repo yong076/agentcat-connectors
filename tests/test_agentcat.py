@@ -4749,6 +4749,44 @@ class AgentCatConnectorTests(unittest.TestCase):
             )
         )
 
+    def test_classify_ignores_mac_codex_desktop_helpers(self) -> None:
+        # Real lines, 2026-12-28. A path is cut at its first space, so "Codex Framework"
+        # and "Codex Computer Use" looked like the CLI: 38 shown, 24 running.
+        app = "/Applications/Codex.app/Contents"
+        framework = f"{app}/Frameworks/Codex Framework.framework/Versions/159.0.8154.113/Helpers"
+        for command in (
+            f"{app}/MacOS/Codex",
+            f"{framework}/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) --type=gpu-process",
+            f"{framework}/Codex (Aperitif Renderer).app/Contents/MacOS/Codex (Aperitif Renderer) --type=renderer",
+            f"{app}/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c features.code_mode_host=true app-server --analytics-default-enabled",
+            f"{app}/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server --listen stdio://",
+            f'{app}/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex -c forced_login_method="chatgpt" exec-server --con',
+            "/Users/me" + f"{app}/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server",
+            "/Users/me/.codex/computer-use/Codex Computer Use.app/Contents/MacOS/SkyComputerUseService",
+        ):
+            with self.subTest(command):
+                self.assertIsNone(agentcat.classify_process(command))
+        for command in (
+            "codex --no-daemon -c shell_environment_policy.set.SSH_CONNECTION=''",
+            "/opt/homebrew/bin/codex exec fix the build",
+            "codex exec look at /Applications/Codex.app/Contents/Frameworks and ~/.codex/computer-use/",
+            f"{app}/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex exec fix the build",
+        ):
+            with self.subTest(command):
+                self.assertEqual(agentcat.classify_process(command), "codex")
+
+    def test_activity_leaves_out_the_quota_checks_this_daemon_runs(self) -> None:
+        if agentcat.IS_WINDOWS:
+            self.skipTest("posix ps path")
+        listing = (f"  10     1   3.0  2048 S    claude\n"
+                   f"  11  {os.getpid()}  90.0  4096 R    /Users/me/.local/bin/claude -p /usage --no-session-persistence\n"
+                   f"  12  {os.getpid()}  50.0  4096 R    codex app-server\n")
+        completed = agentcat.subprocess.CompletedProcess(["/bin/ps"], 0, stdout=listing, stderr="")
+        with patch.object(agentcat.subprocess, "run", return_value=completed) as run:
+            activity = agentcat.terminal_activity_snapshot()
+        self.assertEqual([row["pid"] for row in activity["processes"]], [10])
+        self.assertGreaterEqual(run.call_args.kwargs["timeout"], 10)
+
     def test_classify_ignores_codex_desktop_stdio_app_servers(self) -> None:
         self.assertIsNone(
             agentcat.classify_process(

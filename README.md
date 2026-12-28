@@ -188,9 +188,17 @@ There is no cross-source account deduplication by email, label, or quota similar
 does not attribute terminals, tokens, costs, or historical sessions to accounts,
 and does not adopt additional transcript homes. WSL profiles are not imported yet.
 
-Only normalized quota rows are cached in memory. The raw account response,
-emails, organization IDs, authentication provenance, credential paths, and error
-text are neither logged nor persisted. Source data older than five minutes is
+Orca can also keep a Claude sign-in in its own profile home, whose `projects` folder
+links back to `~/.claude`. That home is left out of usage counting, so an account that
+is signed in only there looked signed out. Every five minutes the account check reads
+Orca's list once more for these homes. A row is used only when the quota names that
+profile and the profile's own `.claude.json` holds the same email. It becomes a normal
+account row in the local `cli-probe.json`, like every other CLI home, with Orca's own
+check time. If a CLI home answers for the same account, that answer wins.
+
+For the bridge itself, only normalized quota rows are cached in memory. The raw
+account response, emails, organization IDs, authentication provenance, credential
+paths, and error text are neither logged nor persisted. Source data older than five minutes is
 marked stale; after fifteen minutes (or without a valid source timestamp), quotas
 are hidden. A CLI failure clears bridge rows and leaves the existing single-account
 Claude collector unchanged. Calls time out after two seconds and failed probes
@@ -255,6 +263,8 @@ compatibility aliases, and safe fallback behavior. Golden app fixtures live in
 Agent Cat can read `~/.agentcat/latest-snapshot.json` or call the local API. The snapshot includes usage plus `activity.processes`, `activity.countsByProvider`, `activity.totalCPUPercent`, `activity.totalMemoryBytes`, `activity.memoryBytesByProvider`, `activity.runnableProcessCount`, `activity.activityScore`, and `activity.motionStage` so sandboxed Mac builds can use the connector instead of direct process scanning.
 
 `activity.motionStage` is based on current activity, not raw agent count. The connector uses `totalCPUPercent + runnableProcessCount * 4` as the activity score and emits the same four stages as the app: `sleeping` when no agent process is present, `walking` while processes are present but mostly waiting, `running` from 7 points, and `sprinting` from 22 points.
+
+When a process scan fails or times out, the reply keeps the last complete list with its original `updatedAt` and adds `activity.stale: true`. A failed scan is never reported as zero agents while a list from the last ten minutes exists; after that, `activity.status` is `error`.
 
 Memory usage is local RSS memory from `/bin/ps`, exposed per process as `memoryBytes` and grouped by provider as `memoryBytesByProvider`. It does not inspect prompts, transcripts, or model responses.
 

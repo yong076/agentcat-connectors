@@ -6,6 +6,8 @@ Every probe is read-only toward the CLI's home:
   with CODEX_HOME set to the home.
 - Claude: `claude -p /usage --no-session-persistence` with CLAUDE_CONFIG_DIR
   for non-default homes; identity from that home's own `oauthAccount`.
+- Claude accounts signed in only inside Orca: Orca's own `account list --json`.
+  Orca already read those numbers; nothing signs in or refreshes on its behalf.
 - Grok / Kimi: the CLI's own stored access token against the provider's usage
   endpoint. An expired token is reported, never refreshed: refreshing would
   rotate the credential the CLI itself relies on.
@@ -28,18 +30,35 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 HOME = Path((os.environ.get("USERPROFILE") if os.name == "nt" else None)
             or os.environ.get("HOME") or os.path.expanduser("~"))
 CLAUDE_USAGE_TIMEOUT_SECONDS = 60
+CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 20
+# Failures that say nothing about the account: the machine was too busy, or the
+# answer was not usable this time.
+TRANSIENT_REASONS = frozenset((
+    "cli_timeout", "cli_failed", "usage_unavailable", "usage_unparsed", "home_scan_incomplete",
+))
+LAST_GOOD_MAX_AGE_SECONDS = 86400
 _EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[^@\s]{1,253}$")
+# `Current week (all models): 51% used · day 5 of 7 · resets Dec 31 at 10am (Asia/Seoul)`
+# The CLI adds and drops the middle parts between releases. Only the percentage
+# and the part that starts with `resets` are read; requiring the exact line hid
+# the all-models limit of every account from 2026-12 on, and the app then showed
+# the Fable-only limit in its place.
 _CLAUDE_LINE_RE = re.compile(
-    r"^\s*Current (session|week)(?: \(([^)]+)\))?:\s*(\d{1,3}(?:\.\d+)?)% used"
-    r"(?:\s*·\s*resets\s+(.+?))?\s*$",
+    r"^\s*Current (session|week)(?: \(([^)]+)\))?:\s*(\d{1,3}(?:\.\d+)?)% used\b(.*)$",
     re.IGNORECASE,
 )
-# Claude prints `Sep 24 at 11:10pm`, `Sep 26, 4:09pm` (current CLI) or a bare
-# `4pm` for a reset later today, each optionally followed by `(Zone/Name)`.
+_CLAUDE_RESET_PART_RE = re.compile(r"^resets\s+(.+)$", re.IGNORECASE)
+# Claude prints `Sep 24 at 11:10pm`, `Sep 26, 4:09pm`, `Jan 1, 2027 at 4pm` (a
+# reset in another year) or a bare `4pm` for a reset later today, each
+# optionally followed by `(Zone/Name)`.
 _CLAUDE_RESET_RE = re.compile(
-    r"^(?:([A-Z][a-z]{2})\s+(\d{1,2})(?:\s+at\s+|\s*,\s*))?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*(?:\(([^)]+)\))?$",
+    r"^(?:([A-Z][a-z]{2})\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:\s+at\s+|\s*,\s*))?"
+    r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*(?:\(([^)]+)\))?$",
     re.IGNORECASE,
 )
+# Without a subscription login `/usage` still exits 0, but prints the cost of
+# this (empty) session instead of the plan limits.
+_CLAUDE_COST_SUMMARY_RE = re.compile(r"^\s*(?:Total|Estimated) cost:", re.IGNORECASE | re.MULTILINE)
 
 
 def home_key(home: Path) -> str:
@@ -55,13 +74,13 @@ def _clamp(value: float) -> float:
 
 
 def parse_claude_reset(text: str, now: Optional[dt.datetime] = None) -> Optional[int]:
-    """`Sep 24 at 11:10pm (Asia/Seoul)` / `Sep 26, 4:09pm` / `4pm` -> epoch seconds.
+    """`Sep 24 at 11:10pm (Asia/Seoul)` / `Jan 1, 2027 at 4pm` / `4pm` -> epoch seconds.
 
-    The year is implied; a time without a date is the next occurrence of it."""
+    A date without a year, or a time without a date, is its next occurrence."""
     match = _CLAUDE_RESET_RE.match(text.strip())
     if not match:
         return None
-    month_name, day, hour, minute, meridiem, zone_name = match.groups()
+    month_name, day, year, hour, minute, meridiem, zone_name = match.groups()
     try:
         month = dt.datetime.strptime(month_name.title(), "%b").month if month_name else None
         hour24 = int(hour) % 12 + (12 if meridiem.lower() == "pm" else 0)
@@ -83,9 +102,10 @@ def parse_claude_reset(text: str, now: Optional[dt.datetime] = None) -> Optional
             if candidate <= now:
                 candidate += dt.timedelta(days=1)
             return int(candidate.timestamp())
-        candidate = dt.datetime(now.year, month, int(day), hour24, int(minute or 0), tzinfo=tz)
+        candidate = dt.datetime(int(year) if year else now.year, month, int(day),
+                                hour24, int(minute or 0), tzinfo=tz)
         # A reset is always ahead; a date that already passed belongs to next year.
-        if candidate < now - dt.timedelta(days=1):
+        if not year and candidate < now - dt.timedelta(days=1):
             candidate = candidate.replace(year=now.year + 1)
         return int(candidate.timestamp())
     except (ValueError, KeyError, OSError):
@@ -98,7 +118,9 @@ def parse_claude_usage(text: str, now: Optional[dt.datetime] = None) -> List[Dic
         match = _CLAUDE_LINE_RE.match(line)
         if not match:
             continue
-        span, scope, percent, reset = match.groups()
+        span, scope, percent, details = match.groups()
+        parts = (_CLAUDE_RESET_PART_RE.match(part.strip()) for part in details.split("·"))
+        reset = next((part.group(1) for part in parts if part), None)
         used = _clamp(float(percent))
         is_session = span.lower() == "session"
         scope_text = (scope or "").strip()
@@ -121,6 +143,25 @@ def parse_claude_usage(text: str, now: Optional[dt.datetime] = None) -> List[Dic
             "primary": not is_session and all_models,
         })
     return windows
+
+
+def claude_no_limits_reason(
+    usage: str, executable: str, run: Callable[..., subprocess.CompletedProcess], options: Dict[str, Any]
+) -> str:
+    """Why `/usage` printed no limit line: the login ended, or the text changed.
+
+    The CLI's own `auth status` decides, so an API-key home is never told to sign
+    in. It is asked only after the cost summary, which older CLIs without that
+    subcommand do not print."""
+    if not _CLAUDE_COST_SUMMARY_RE.search(usage):
+        return "usage_unparsed"
+    try:
+        completed = run([executable, "auth", "status"], timeout=CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS, **options)
+        status = json.loads(completed.stdout or "")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "usage_unparsed"
+    signed_out = isinstance(status, dict) and status.get("loggedIn") is False
+    return "cli_login_expired" if signed_out else "usage_unparsed"
 
 
 def _claude_account_config(home: Path, default_home: Path) -> Path:
@@ -162,6 +203,105 @@ def _result(provider: str, home: Path, **fields: Any) -> Dict[str, Any]:
     }
     row.update(fields)
     return row
+
+
+def keep_last_good(row: Dict[str, Any], previous: Any, now: Optional[float] = None) -> Dict[str, Any]:
+    """One failed check must not make an account disappear.
+
+    Returns the last good row of the same home with its original `fetchedAt`, so
+    clients show the numbers as old, not as current. An ended login, another
+    account in that home, a window that has reset since, and anything older than
+    a day are never carried over."""
+    if row.get("status") == "ok" or row.get("reason") not in TRANSIENT_REASONS or not isinstance(previous, dict):
+        return row
+    if previous.get("status") != "ok" or any(previous.get(k) != row.get(k) for k in ("provider", "homeKey")):
+        return row
+    if any(row.get(k) and previous.get(k) and row[k] != previous[k] for k in ("accountID", "email")):
+        return row
+    now = time.time() if now is None else now
+    fetched = previous.get("fetchedAt")
+    if not isinstance(fetched, (int, float)) or not 0 <= now - fetched <= LAST_GOOD_MAX_AGE_SECONDS:
+        return row
+    windows = [w for w in previous.get("windows") or [] if isinstance(w, dict)]
+    current = [w for w in windows if not (isinstance(w.get("resetsAt"), (int, float)) and w["resetsAt"] <= now)]
+    if not current and not previous.get("balances"):
+        return row
+    kept = {**previous, "windows": current, "lastFailure": {"reason": row["reason"], "at": int(now)}}
+    if len(current) < len(windows):
+        kept.pop("rateLimitReached", None)  # The full window may be the one that reset.
+    return kept
+
+
+def _orca_claude_windows(quota: Dict[str, Any]) -> List[Dict[str, Any]]:
+    windows: List[Dict[str, Any]] = []
+    for name, window_id, label, minutes, model in (
+        ("session", "claude:5h", "5h", 300, None),
+        ("weekly", "claude:7d", "7d", 10080, None),
+        ("fableWeekly", "claude:7d:fable", "Fable 7d", 10080, "Fable"),
+    ):
+        bucket = quota.get(name)
+        # Reject a window whose meaning changed instead of relabelling it.
+        if not isinstance(bucket, dict) or bucket.get("windowMinutes") != minutes:
+            continue
+        used, reset = _number(bucket.get("usedPercent")), _number(bucket.get("resetsAt"))
+        if used is None or not 0 <= used <= 100:
+            continue
+        windows.append({
+            "id": window_id, "label": label, "windowDurationMins": minutes,
+            "usedPercent": used, "remainingPercent": 100.0 - used,
+            "resetsAt": int(reset / 1000) if reset and 0 < reset < 1e14 else None,
+            "model": model, "primary": name == "weekly",
+        })
+    return windows
+
+
+def orca_claude_rows(payload: Any, default_home: Path, now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """`orca account list --json` -> rows for the sign-ins Orca keeps in their own home.
+
+    Orca gives each Claude sign-in a profile folder whose `projects` links back to
+    the default home. Home discovery rightly leaves it out of usage counting, but
+    it can be the only place the account is signed in: the default home then looks
+    signed out while that very account is in use.
+
+    The quota must name the profile it was read from. During an account switch it
+    can still belong to the previous one."""
+    result = payload.get("result") if isinstance(payload, dict) and payload.get("ok") is True else None
+    claude = result.get("claude") if isinstance(result, dict) else None
+    rates = result.get("rateLimits") if isinstance(result, dict) else None
+    accounts = claude.get("accounts") if isinstance(claude, dict) else None
+    if not isinstance(accounts, list) or not isinstance(rates, dict):
+        raise ValueError("orca_account_list_invalid")
+    now = time.time() if now is None else now
+    quotas = [rates.get("claude")]
+    inactive = rates.get("inactiveClaudeAccounts")
+    quotas += [r.get("rateLimits") for r in (inactive if isinstance(inactive, list) else []) if isinstance(r, dict)]
+    rows: List[Dict[str, Any]] = []
+    for account in accounts:
+        if not isinstance(account, dict) or account.get("managedAuthRuntime") != "host":
+            continue
+        account_id, raw_home = account.get("id"), account.get("home")
+        if not isinstance(account_id, str) or not account_id or not isinstance(raw_home, str) or not raw_home:
+            continue
+        home = Path(raw_home)
+        identity = claude_identity(home, default_home)
+        email = _email(account.get("email"))
+        if not email or (identity["email"] or "").lower() != email.lower():
+            continue  # The folder does not hold the account Orca names.
+        best: Optional[Dict[str, Any]] = None
+        for quota in quotas:
+            metadata = quota.get("usageMetadata") if isinstance(quota, dict) else None
+            if not isinstance(metadata, dict) or metadata.get("authProvenance") != f"profile:{account_id}":
+                continue
+            updated = _number(quota.get("updatedAt"))
+            windows = _orca_claude_windows(quota)
+            if not windows or not updated or not 0 < updated / 1000 <= now + 60:
+                continue
+            if best is None or updated / 1000 > best["fetchedAt"]:
+                # Orca's own check time: asking Orca again does not make it newer.
+                best = {"windows": windows, "fetchedAt": int(updated / 1000)}
+        fields = best or {"status": "error", "reason": "usage_unavailable"}
+        rows.append(_result("claude", home, via="orca", **identity, **claude_account_details(home, default_home), **fields))
+    return rows
 
 
 def claude_api_billing_mode(home: Path) -> Optional[str]:
@@ -227,20 +367,20 @@ def probe_claude_home(
         env.pop("CLAUDE_CONFIG_DIR", None)
     else:
         env["CLAUDE_CONFIG_DIR"] = str(home)
+    options: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        # `used · resets` carries U+00B7; a cp949/cp1252 locale decode on
+        # Windows mangles it and the reset time is silently dropped.
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+        "cwd": str(cwd) if cwd else None,
+    }
     try:
-        completed = run(
-            [executable, "-p", "/usage", "--no-session-persistence"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            # `used · resets` carries U+00B7; a cp949/cp1252 locale decode on
-            # Windows mangles it and the reset time is silently dropped.
-            encoding="utf-8",
-            errors="replace",
-            timeout=CLAUDE_USAGE_TIMEOUT_SECONDS,
-            env=env,
-            cwd=str(cwd) if cwd else None,
-        )
+        completed = run([executable, "-p", "/usage", "--no-session-persistence"],
+                        timeout=CLAUDE_USAGE_TIMEOUT_SECONDS, **options)
     except subprocess.TimeoutExpired:
         return _result("claude", home, status="error", reason="cli_timeout", **identity)
     except OSError:
@@ -262,7 +402,8 @@ def probe_claude_home(
             if isinstance(passes.get("extraUsageEnabled"), bool):
                 details["extraUsageEnabled"] = passes["extraUsageEnabled"]
     if not windows:
-        return _result("claude", home, status="error", reason="usage_unparsed", **identity, **details)
+        reason = claude_no_limits_reason(completed.stdout or "", executable, run, options)
+        return _result("claude", home, status="error", reason=reason, **identity, **details)
     return _result("claude", home, windows=windows, **identity, **details)
 
 
@@ -302,7 +443,7 @@ def probe_codex_home(home: Path, server_factory: Callable[[Path], Any]) -> Dict[
         usage = server.usage() or {}
     except Exception as exc:  # the app-server raises its own error type
         reason = "unauthorized" if "401" in str(exc) or "unauthorized" in str(exc).lower() else "cli_failed"
-        return _result("codex", home, status="error", reason=reason)
+        return _result("codex", home, status="error", reason=reason, accountID=codex_account_id(home))
     finally:
         try:
             server.close()
@@ -959,12 +1100,14 @@ def parse_copilot_user(payload: Any) -> Dict[str, Any]:
 
 
 def gh_accounts(run: Callable[..., Any] = subprocess.run) -> List[Dict[str, str]]:
-    """Every github.com account the gh CLI is logged into: (login, token)."""
+    """Every github.com account the gh CLI is logged into: (login, token).
+
+    A `gh` that did not answer in time raises: that is not a signed-out CLI."""
     try:
         status = run(["gh", "auth", "status", "--hostname", "github.com", "--json", "hosts"],
                      capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         hosts = json.loads(status.stdout).get("hosts", {}).get("github.com", []) if status.returncode == 0 else []
-    except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
+    except (OSError, ValueError, AttributeError):
         hosts = []
     logins = [h.get("login") for h in hosts if isinstance(h, dict) and isinstance(h.get("login"), str)]
     accounts = []
@@ -972,7 +1115,7 @@ def gh_accounts(run: Callable[..., Any] = subprocess.run) -> List[Dict[str, str]
         args = ["gh", "auth", "token", "--hostname", "github.com"] + (["--user", login] if login else [])
         try:
             out = run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             continue
         token = (out.stdout or "").strip()
         if out.returncode == 0 and token:

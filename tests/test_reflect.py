@@ -2006,6 +2006,9 @@ class SchedulerTests(ReflectTestCase):
             self.assertFalse(agentcat.reflect_daemon_idle())
         with patch.object(agentcat, "terminal_activity_snapshot", side_effect=RuntimeError("ps failed")):
             self.assertFalse(agentcat.reflect_daemon_idle())
+        # What a timed-out `ps` really returns: a busy machine is not an idle one.
+        with patch.object(agentcat, "terminal_activity_snapshot", return_value={"status": "error", "motionStage": "sleeping"}):
+            self.assertFalse(agentcat.reflect_daemon_idle())
 
     def test_run_daemon_writes_default_config_and_starts_scheduler(self):
         started = []
