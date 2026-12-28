@@ -5375,9 +5375,11 @@ def codex_managed_connection_limits(row: Dict[str, Any]) -> Dict[str, Any]:
 # Only normalized, privacy-safe rows are cached, never Orca's raw account list.
 ORCA_ACCOUNTS_ENABLED = True
 ORCA_ACCOUNTS_TTL_SECONDS = 60
-ORCA_ACCOUNTS_TIMEOUT_SECONDS = 2
-# The account-check thread can wait; a busy machine took 60 s for this list.
-ORCA_PROBE_TIMEOUT_SECONDS = 90
+# Orca 1.4.320 needs 2.1-2.3 s for this list on the owner's Mac (p99 4.2 s, slowest
+# 8.7 s in 1,479 logged calls), so the earlier 2 s limit cut off almost every answer.
+ORCA_ACCOUNTS_TIMEOUT_SECONDS = 5
+# The account-check thread can wait longer. A hung Orca holds the call for 60 s.
+ORCA_PROBE_TIMEOUT_SECONDS = 20
 _ORCA_ACCOUNTS_LOCK = threading.Lock()
 _ORCA_ACCOUNTS_CACHE: List[Dict[str, Any]] = []
 _ORCA_ACCOUNTS_CHECKED_AT: Optional[float] = None
@@ -20939,6 +20941,11 @@ def _run_daemon_impl(args: argparse.Namespace) -> int:
     # The previous snapshot is loaded once into memory after binding; we bind first
     # and move the initial build into the background: returning users see their last
     # snapshot instantly while it refreshes underneath them.
+    # A reply needs the interpreter lock several times, and each time it waited up to
+    # 5 ms (the default) for the threads that parse history. With 1 ms, a snapshot
+    # reply took 21-25 ms instead of 87-120 ms beside two busy threads, at the same
+    # parsing speed. The app takes a slow reply for a dead connector.
+    sys.setswitchinterval(0.001)
     try:
         server = ThreadingHTTPServer((args.host, args.port), AgentCatHandler)
         _DAEMON_BIND_PORT = getattr(server, "server_address", (args.host, args.port))[1]

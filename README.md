@@ -198,10 +198,10 @@ check time. If a CLI home answers for the same account, that answer wins.
 
 For the bridge itself, only normalized quota rows are cached in memory. The raw
 account response, emails, organization IDs, authentication provenance, credential
-paths, and error text are neither logged nor persisted. Source data older than five minutes is
-marked stale; after fifteen minutes (or without a valid source timestamp), quotas
-are hidden. A CLI failure clears bridge rows and leaves the existing single-account
-Claude collector unchanged. Calls time out after two seconds and failed probes
+paths, and error text are neither logged nor persisted. Source data older than
+five minutes is marked stale; after fifteen minutes (or without a valid source
+timestamp), quotas are hidden. A CLI failure clears bridge rows and leaves the existing single-account
+Claude collector unchanged. Calls time out after five seconds and failed probes
 also wait one minute before retrying. The bridge never launches the Orca app,
 reads credential files, changes accounts, or refreshes OAuth credentials itself.
 

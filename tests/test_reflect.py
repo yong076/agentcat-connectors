@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -2032,6 +2033,7 @@ class SchedulerTests(ReflectTestCase):
 
             return T()
 
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
         with patch.object(agentcat, "ThreadingHTTPServer", FakeServer), \
                 patch.object(agentcat.threading, "Thread", side_effect=fake_thread), \
                 patch.object(agentcat, "prune_events"), \
@@ -2043,6 +2045,8 @@ class SchedulerTests(ReflectTestCase):
         self.assertEqual(code, 0)
         self.assertIn(agentcat.reflect_scheduler_loop, started)
         self.assertFalse(json.loads(agentcat.REFLECT_CONFIG_FILE.read_text())["enabled"])
+        # Web replies must get a turn while other threads parse history.
+        self.assertLessEqual(sys.getswitchinterval(), 0.001)
 
 
 # ---------------------------------------------------------------------------
