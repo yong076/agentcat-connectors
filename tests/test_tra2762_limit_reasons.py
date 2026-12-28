@@ -60,6 +60,15 @@ class CodexLimitReasonTests(LimitReasonTestCase):
         self.assertEqual(limits["status"], "not_configured")
         self.assertEqual(limits["reason"], "token_missing")
 
+    def test_half_written_auth_file_is_not_a_sign_out(self):
+        home = self.home / ".codex"
+        home.mkdir()
+        (home / "auth.json").write_text('{"tokens": {"acc', encoding="utf-8")
+        with patch.object(agentcat, "active_codex_home", return_value=home):
+            limits = agentcat.codex_live_limits(force=True)
+        self.assertEqual(limits["status"], "not_configured")
+        self.assertIsNone(limits.get("reason"))
+
     def test_auth_without_an_access_token_needs_a_login(self):
         limits = agentcat.codex_live_limits_for_auth({"tokens": {}}, "codex:test-no-token", force=True)
         self.assertEqual(limits["reason"], "token_missing")
@@ -91,6 +100,13 @@ class GeminiLimitReasonTests(LimitReasonTestCase):
         with patch.object(agentcat, "gemini_access_token", return_value=None):
             limits = agentcat.gemini_live_limits(force=True)
         self.assertEqual(limits["reason"], "token_missing")
+
+    def test_half_written_oauth_file_is_not_a_sign_out(self):
+        self.write_settings("oauth-personal")
+        (self.home / ".gemini" / "oauth_creds.json").write_text('{"access_', encoding="utf-8")
+        limits = agentcat.gemini_live_limits(force=True)
+        self.assertEqual(limits["status"], "not_configured")
+        self.assertIsNone(limits.get("reason"))
 
     def test_gemini_never_set_up_stays_reasonless(self):
         with patch.object(agentcat, "read_gemini_auth_type", return_value=None):

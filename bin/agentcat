@@ -4484,6 +4484,12 @@ def read_codex_auth(home: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     return raw if isinstance(raw, dict) and not raw.get("_agentcat_error") else None
 
 
+def _login_file_unreadable(path: Path) -> bool:
+    """A locked or half-written login file says nothing about the login (TRA-6064)."""
+    raw = read_json(path)
+    return isinstance(raw, dict) and "_agentcat_error" in raw
+
+
 def _jwt_claims_unverified(token: Any) -> Dict[str, Any]:
     """Decode local JWT display claims without treating them as authorization.
 
@@ -5142,7 +5148,8 @@ def codex_live_limits(force: bool = False) -> Dict[str, Any]:
     home = active_codex_home()
     auth = read_codex_auth(home)
     if not auth:
-        return empty_limits(reason="token_missing")
+        unreadable = _login_file_unreadable(home / "auth.json")
+        return empty_limits(reason=None if unreadable else "token_missing")
     return codex_live_limits_for_auth(auth, codex_home_limits_cache_key(home, auth), force=force)
 
 
@@ -7313,7 +7320,8 @@ def gemini_live_limits(force: bool = False) -> Dict[str, Any]:
     try:
         token = gemini_access_token()
         if not token:
-            return empty_limits(reason="token_missing")
+            unreadable = _login_file_unreadable(HOME / ".gemini" / "oauth_creds.json")
+            return empty_limits(reason=None if unreadable else "token_missing")
         tier_payload, quota_payload = fetch_code_assist_quota(token, project_id)
         limits = gemini_limits_from_quota_response(quota_payload, tier_payload, source=GEMINI_CODE_ASSIST_URL)
         write_live_limits_cache("gemini", limits)
