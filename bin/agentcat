@@ -241,6 +241,8 @@ CLAUDE_STATUSLINE_MIN_INTERVAL_SECONDS = 15
 CLAUDE_STATUSLINE_DUPLICATE_INTERVAL_SECONDS = 30
 JOURNAL_CURSOR_FILE = AGENTCAT_HOME / "jsonl-cursor.json"
 CODEX_SESSIONS_CURSOR_FILE = AGENTCAT_HOME / "codex-sessions-cursor.json"
+CLAUDE_SOURCE_MEMO_FILE = AGENTCAT_HOME / "claude-source-memo.json"
+ANTIGRAVITY_MEMO_FILE = AGENTCAT_HOME / "antigravity-memo.json"
 # Bump whenever a counting bug means the *persisted rollups* are wrong, not just
 # the code that produced them. The cursor stores accumulated totals plus a
 # per-file byte offset, so a file already read to EOF is never re-parsed — a
@@ -3586,7 +3588,7 @@ def write_json_atomic(path: Path, payload: Any) -> None:
         with tmp_path.open("w", encoding="utf-8") as fh:
             # Snapshot readers do not need whitespace for years of usage history.
             json.dump(payload, fh, ensure_ascii=False, sort_keys=True,
-                      **({"separators": (",", ":")} if path == LATEST_SNAPSHOT else {"indent": 2}))
+                      **({"separators": (",", ":")} if path in (LATEST_SNAPSHOT, CLAUDE_SOURCE_MEMO_FILE, ANTIGRAVITY_MEMO_FILE) else {"indent": 2}))
             fh.write("\n")
         # Lock down private state files (snapshot, caches, update channel/state) to
         # owner-only before publishing. External configs (e.g. ~/.gemini) keep their
@@ -10527,7 +10529,15 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     files = codex_session_files()
     cursor = load_codex_sessions_cursor()
     home_configuration = _codex_home_configuration()
-    configuration_changed = cursor.get("homeConfiguration") != home_configuration
+    saved_configuration = cursor.get("homeConfiguration")
+    # Until one folder scan finishes, only the default homes are known. That is
+    # not a change of homes: acting on it read every session again, twice, on
+    # each start of a busy machine.
+    homes_unknown = (not _HOME_CANDIDATES_SCANNED and isinstance(saved_configuration, dict)
+                     and saved_configuration.get("settings") == home_configuration["settings"])
+    if homes_unknown:
+        home_configuration = saved_configuration
+    configuration_changed = saved_configuration != home_configuration
     if not files and not configuration_changed and not force_rebuild:
         return result
 
@@ -10611,7 +10621,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     old_paths = cursor.get("usagePaths", {})
     topology_changed = (
         bool(cursor.get("files")) and "homeDaily" not in cursor
-    ) or any(selected.get(p) != hid for p, hid in old_paths.items())
+    ) or (not homes_unknown and any(selected.get(p) != hid for p, hid in old_paths.items()))
     last_rebuild = cursor.get("lastRebuildAt", {})
     # Rollups are shared across homes. Routine scans require EVERY home to be
     # due. A changed home configuration is a one-shot exception, then the new
@@ -10648,7 +10658,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
             cursor["_dirty"] = True
         cursor["usagePaths"] = {**old_paths, **selected}
     else:
-        cursor["usagePaths"] = selected
+        cursor["usagePaths"] = {**old_paths, **selected} if homes_unknown else selected
     cursor["homeConfiguration"] = home_configuration
     home_daily = cursor.setdefault("homeDaily", {})
     file_cursors: Dict[str, Any] = cursor["files"]
@@ -11914,6 +11924,45 @@ def cursor_recently_saved(path: Path) -> bool:
         return False
 
 
+# Bump when a parser behind a saved memo changes what it counts.
+READ_MEMO_VERSION = 1
+READ_MEMO_SAVE_INTERVAL_SECONDS = 3600.0
+# Memo files this process has already loaded.
+_READ_MEMOS_LOADED: Set[str] = set()
+
+
+def load_read_memo(path: Path, memo: Dict[str, Any], decode: Callable[[Any], Any]) -> None:
+    """Fill ``memo`` once per process with what an earlier process already read.
+
+    Without it every daemon start reads the whole local history again. Each
+    entry carries its file's signature, so a changed file is still read.
+    """
+    if str(path) in _READ_MEMOS_LOADED:
+        return
+    _READ_MEMOS_LOADED.add(str(path))
+    raw = read_json(path)
+    if not isinstance(raw, dict) or raw.get("version") != READ_MEMO_VERSION or not isinstance(raw.get("files"), dict):
+        return
+    for key, value in raw["files"].items():
+        try:
+            memo.setdefault(key, decode(value))
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+            continue
+
+
+def save_read_memo(path: Path, files: Callable[[], Dict[str, Any]]) -> None:
+    """Save at most hourly: a later process only re-reads what changed since."""
+    try:
+        if time.time() - path.stat().st_mtime < READ_MEMO_SAVE_INTERVAL_SECONDS:
+            return
+    except OSError:
+        pass
+    try:
+        write_json_atomic(path, {"version": READ_MEMO_VERSION, "files": files()})
+    except OSError as exc:
+        logging.debug("read memo save failed: %s", exc)
+
+
 def save_journal_cursor(cursor: Dict[str, Any]) -> bool:
     global _JOURNAL_CURSOR_CACHE
     tmp = unique_atomic_tmp_path(JOURNAL_CURSOR_FILE)
@@ -12679,6 +12728,12 @@ def _claude_journal_file_tokens(path: Path) -> Optional[int]:
     return committed + tail
 
 
+def _decode_claude_source_memo(value: Any) -> Tuple[int, int, int, int, int, int]:
+    if len(value) != 6 or any(type(item) is not int or item < 0 for item in value):
+        raise ValueError("bad memo entry")
+    return tuple(value)
+
+
 def claude_usage_by_source() -> Dict[str, Any]:
     """Sum Claude journal tokens split by surface (CLI vs Desktop app).
 
@@ -12692,6 +12747,8 @@ def claude_usage_by_source() -> Dict[str, Any]:
     (which can be hundreds of MB).
     """
     with _CLAUDE_USAGE_BY_SOURCE_LOCK:
+        load_read_memo(CLAUDE_SOURCE_MEMO_FILE, _CLAUDE_SOURCE_FILE_MEMO, _decode_claude_source_memo)
+        before = dict(_CLAUDE_SOURCE_FILE_MEMO)
         # Desktop-launched Claude Code journals live in the shared CLI dir;
         # reattribute them to "app" by session id. Totals are memoized per file
         # and classified at sum time, so a new desktop index entry moves an
@@ -12712,6 +12769,8 @@ def claude_usage_by_source() -> Dict[str, Any]:
                 per_source[file_surface] += tokens
         for key in [key for key in _CLAUDE_SOURCE_FILE_MEMO if key not in seen]:
             del _CLAUDE_SOURCE_FILE_MEMO[key]
+        if _CLAUDE_SOURCE_FILE_MEMO != before:
+            save_read_memo(CLAUDE_SOURCE_MEMO_FILE, lambda: _CLAUDE_SOURCE_FILE_MEMO)
     cli_tokens = per_source["cli"]
     app_tokens = per_source["app"]
     by_surface = {k: v for k, v in {"cli": cli_tokens, "app": app_tokens}.items() if v > 0}
@@ -14077,6 +14136,25 @@ def antigravity_read_gen_rows(database: Path) -> List[Any]:
     )
 
 
+def _decode_antigravity_memo(value: Any) -> Tuple[Any, Any]:
+    signature, generations = value
+    if len(signature) != 4 or any(type(item) is not int for item in signature):
+        raise ValueError("bad memo entry")
+    decoded = []
+    for model, when, metrics in generations:
+        if not isinstance(model, str) or any(type(count) is not int for count in metrics.values()):
+            raise ValueError("bad memo entry")
+        decoded.append((model, dt.datetime.fromisoformat(when) if when else None, metrics))
+    return tuple(signature), decoded
+
+
+def _encode_antigravity_memo() -> Dict[str, Any]:
+    with _ANTIGRAVITY_DB_MEMO_LOCK:
+        entries = list(_ANTIGRAVITY_DB_MEMO.items())
+    return {key: [signature, [[model, when.isoformat() if when else None, metrics] for model, when, metrics in generations]]
+            for key, (signature, generations) in entries}
+
+
 def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
     """Return real Antigravity usage from local read-only trajectory databases."""
     existing = [folder for folder in antigravity_conversations_dirs() if folder.exists()]
@@ -14102,6 +14180,9 @@ def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
                 chosen[database.name] = (database, mtime)
     result = empty_provider_usage(source=str(existing[0]))
     events = 0
+    memo_changed = False
+    with _ANTIGRAVITY_DB_MEMO_LOCK:
+        load_read_memo(ANTIGRAVITY_MEMO_FILE, _ANTIGRAVITY_DB_MEMO, _decode_antigravity_memo)
     seen: Set[str] = set()
     for name in sorted(chosen):
         database = chosen[name][0]
@@ -14133,12 +14214,16 @@ def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
             if signature is not None:
                 with _ANTIGRAVITY_DB_MEMO_LOCK:
                     _ANTIGRAVITY_DB_MEMO[key] = (signature, generations)
+                memo_changed = True
         for model, when, metrics in generations:
             if add_usage_metrics(result, model, dict(metrics), when):
                 events += 1
     with _ANTIGRAVITY_DB_MEMO_LOCK:
         for stale_key in [key for key in _ANTIGRAVITY_DB_MEMO if key not in seen]:
             del _ANTIGRAVITY_DB_MEMO[stale_key]
+            memo_changed = True
+    if memo_changed:
+        save_read_memo(ANTIGRAVITY_MEMO_FILE, _encode_antigravity_memo)
     if events == 0:
         return None
     result["status"] = "ok"

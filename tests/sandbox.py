@@ -78,6 +78,8 @@ def _redirect(home: Path, agentcat_home: Path) -> dict:
         "PROVIDER_INSTANCE_SECRET": agentcat_home / "provider-instance.key",
         "JOURNAL_CURSOR_FILE": agentcat_home / "jsonl-cursor.json",
         "CODEX_SESSIONS_CURSOR_FILE": agentcat_home / "codex-sessions-cursor.json",
+        "CLAUDE_SOURCE_MEMO_FILE": agentcat_home / "claude-source-memo.json",
+        "ANTIGRAVITY_MEMO_FILE": agentcat_home / "antigravity-memo.json",
         "CODEX_USAGE_BREAKDOWN_CACHE": agentcat_home / "codex-usage-breakdown-cache.json",
         "CLAUDE_CONFIG_DIR": home / ".claude",
         "CLAUDE_PROJECTS_DIR": home / ".claude" / "projects",
