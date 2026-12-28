@@ -10526,6 +10526,10 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
         "breakdown": empty_breakdown(),
         "projects": empty_projects(),
     }
+    # Read before the files are listed: a scan that finishes on another thread
+    # after that must not vouch for a list made from the default homes only.
+    _discover_provider_homes()
+    homes_scanned = _HOME_CANDIDATES_SCANNED
     files = codex_session_files()
     cursor = load_codex_sessions_cursor()
     home_configuration = _codex_home_configuration()
@@ -10533,7 +10537,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     # Until one folder scan finishes, only the default homes are known. That is
     # not a change of homes: acting on it read every session again, twice, on
     # each start of a busy machine.
-    homes_unknown = (not _HOME_CANDIDATES_SCANNED and isinstance(saved_configuration, dict)
+    homes_unknown = (not homes_scanned and isinstance(saved_configuration, dict)
                      and saved_configuration.get("settings") == home_configuration["settings"])
     if homes_unknown:
         home_configuration = saved_configuration
@@ -10615,6 +10619,10 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
         for identity, candidates in groups.items():
             path, _ = max(candidates.values(), key=lambda item: item[1].st_size)
             selected[identity] = _usage_home_id("codex", path)
+    if homes_unknown:
+        # A session keeps its account until the scan can say where it lives.
+        known_homes = cursor.get("usagePaths", {})
+        selected = {identity: known_homes.get(identity, hid) for identity, hid in selected.items()}
     # Copy-on-write selection preserves the cursor's prior topology.
     _CODEX_FILE_SELECTED = selected
     _CODEX_FILE_PATHS = list(files)
@@ -16548,7 +16556,10 @@ def cli_probe_provider_instances(now: Optional[float] = None) -> List[Dict[str, 
         limits["updatedAt"] = iso_from_timestamp(fetched) if fetched else None
         # A credit balance (Amp, Augment) is live data even without a meter.
         has_balance = isinstance(row.get("balances"), dict) and bool(row["balances"])
-        limits["stale"] = bool(not (quotas or has_balance) or now - fetched > CLI_PROBE_FRESH_SECONDS)
+        # Numbers kept through a failed check are old however recent they are:
+        # that check may have failed because the login ended.
+        limits["stale"] = bool(not (quotas or has_balance) or row.get("lastFailure")
+                               or now - fetched > CLI_PROBE_FRESH_SECONDS)
         if row.get("reason"):
             limits["reason"] = row["reason"]
         elif limits["stale"]:

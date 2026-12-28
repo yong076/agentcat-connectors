@@ -671,7 +671,7 @@ class SnapshotReplacementTests(unittest.TestCase):
             {"provider": "codex", "homeKey": "a" * 16, "email": "yo@gmail.com", "accountID": "acct-a", "status": "ok",
              "windows": week(10.0), "fetchedAt": now},
             {"provider": "codex", "homeKey": "b" * 16, "email": "hello@trappist.app", "accountID": "acct-b", "status": "ok",
-             "windows": week(20.0), "fetchedAt": now - 7200, "lastFailure": {"reason": "cli_failed", "at": now}},
+             "windows": week(20.0), "fetchedAt": now - 60, "lastFailure": {"reason": "cli_failed", "at": now}},
         ])
         ident = lambda account: agentcat.provider_instance_id("codex", f"native:{account}")
         borrowed = [{"id": ident(account), "providerID": "codex", "label": "Codex · AB12",

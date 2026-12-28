@@ -123,9 +123,17 @@ class RestartMemoTests(HomeDiscoveryTestCase):
         agentcat.save_codex_sessions_cursor(agentcat.load_codex_sessions_cursor())
         rebuilt = copy.deepcopy(agentcat.load_codex_sessions_cursor()["lastRebuildAt"])
         self.assertEqual(len(rebuilt), 2)
+        homes = dict(agentcat.load_codex_sessions_cursor()["usagePaths"])
+        self.assertEqual(len(set(homes.values())), 2)
+        # While the scan is unfinished only a copy in the default home is seen.
+        copy_of_second = agentcat.HOME / ".codex" / second.relative_to(agentcat.HOME / ".codex-2")
+        copy_of_second.parent.mkdir(parents=True, exist_ok=True)
+        copy_of_second.write_bytes(second.read_bytes())
         self.restart()
         with patch.object(agentcat, "_scan_provider_homes", side_effect=agentcat.home_signatures.DiscoveryTimeout()):
             unfinished = agentcat.codex_sessions_snapshot()
+        self.assertEqual(agentcat.load_codex_sessions_cursor()["usagePaths"], homes)
+        copy_of_second.unlink()
         self.assertEqual(unfinished["tokens"], before["tokens"])
         self.assertNotIn("pendingReconcile", unfinished)
         agentcat._HOME_CANDIDATES_KEY = None  # the retry finishes
