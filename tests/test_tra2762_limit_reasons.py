@@ -87,6 +87,19 @@ class CodexLimitReasonTests(LimitReasonTestCase):
         (home / "config.toml").write_bytes(b"\xff\xfe\x00")
         self.assertEqual(agentcat.codex_local_login(home), (None, None))
 
+    def test_only_a_plain_file_store_proves_a_sign_out(self):
+        home = self.codex_home()
+        for value, reason in (('"""keyring"""', None), ('"file" # default', "token_missing")):
+            (home / "config.toml").write_text("cli_auth_credentials_store = " + value + "\n", encoding="utf-8")
+            self.assertEqual(agentcat.codex_local_login(home), (None, reason), value)
+
+    def test_background_refresh_keeps_the_api_key_reason(self):
+        home = self.codex_home()
+        (home / "auth.json").write_text('{"OPENAI_API_KEY": "sk-test"}', encoding="utf-8")
+        with patch.object(agentcat, "active_codex_home", return_value=home):
+            limits = agentcat.background_live_limits("codex", agentcat.codex_live_limits)
+        self.assertEqual(limits["reason"], "not_applicable")
+
     def test_default_snapshot_says_a_logged_out_codex_needs_a_login(self):
         with patch.object(agentcat, "active_codex_home", return_value=self.codex_home()):
             limits = agentcat.runtime_limits()["codex"]

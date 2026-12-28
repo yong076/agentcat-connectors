@@ -3878,9 +3878,9 @@ def quota_urlopen(request: Any, timeout: float = LIVE_LIMITS_REQUEST_TIMEOUT_SEC
 def background_live_limits(provider: str, refresh: Any) -> Dict[str, Any]:
     if provider == "codex":
         home = active_codex_home()
-        auth = read_codex_auth(home)
-        if not auth:
-            return empty_limits()
+        auth, reason = codex_local_login(home)
+        if not auth or reason:
+            return empty_limits(reason=reason)
         provider = codex_home_limits_cache_key(home, auth)
     cached = cached_live_limits(provider, LIVE_LIMITS_MAX_AGE_SECONDS)
     if cached is None:
@@ -4496,9 +4496,17 @@ def _codex_credentials_may_be_in_keyring(home: Path) -> bool:
         line = line.strip()
         if line.startswith("["):
             break
-        if re.match(r"['\"]?cli_auth_credentials_store['\"]?\s*=\s*['\"](keyring|auto)['\"]", line):
-            return True
+        if line.startswith("#") or "cli_auth_credentials_store" not in line:
+            continue
+        # Only a plain "file" value proves the credentials live in auth.json.
+        return not re.match(r"""[^=]*=\s*(["'])file\1\s*(#.*)?$""", line)
     return False
+
+
+def _codex_no_token_reason(auth: Dict[str, Any]) -> str:
+    """An API-key login has no subscription quota; anything else needs `codex login`."""
+    api_key = auth.get("OPENAI_API_KEY")
+    return "not_applicable" if isinstance(api_key, str) and api_key else "token_missing"
 
 
 def codex_local_login(home: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -4515,8 +4523,7 @@ def codex_local_login(home: Path) -> Tuple[Optional[Dict[str, Any]], Optional[st
         return None, "token_missing"
     if oauth_tokens(raw).get("access_token"):
         return raw, None
-    api_key = raw.get("OPENAI_API_KEY")
-    return raw, "not_applicable" if isinstance(api_key, str) and api_key else "token_missing"
+    return raw, _codex_no_token_reason(raw)
 
 
 def _jwt_claims_unverified(token: Any) -> Dict[str, Any]:
@@ -5114,10 +5121,8 @@ def codex_live_limits_for_auth(
     elif cached:
         return _codex_public_limits(sanitize_codex_cached_limits(cached))
     if not isinstance(access_token, str) or not access_token:
-        # An API-key login has no subscription quota; anything else needs `codex login`
-        # (TRA-2762). Without a reason the app could only point at Setup, a dead end.
-        api_key = auth.get("OPENAI_API_KEY")
-        return empty_limits(reason="not_applicable" if isinstance(api_key, str) and api_key else "token_missing")
+        # Without a reason the app could only point at Setup, a dead end (TRA-2762).
+        return empty_limits(reason=_codex_no_token_reason(auth))
 
     last_error: Optional[Exception] = None
     login_expired = False
@@ -5327,9 +5332,13 @@ def codex_provider_instances_with_completeness(
         else:
             cache_key = f"codex-instance:{entry['id'].rsplit(':', 1)[-1]}"
             try:
-                limits = background_live_limits(
-                    cache_key, lambda auth=auth, cache_key=cache_key: codex_live_limits_for_auth(auth, cache_key)
-                )
+                if auth and not oauth_tokens(auth).get("access_token"):
+                    # Nothing to fetch, and a background refresh would drop the reason.
+                    limits = empty_limits(reason=_codex_no_token_reason(auth))
+                else:
+                    limits = background_live_limits(
+                        cache_key, lambda auth=auth, cache_key=cache_key: codex_live_limits_for_auth(auth, cache_key)
+                    )
                 limits = _codex_public_limits(limits)
             except Exception as exc:
                 limits = empty_limits(status="error", error=str(exc))
@@ -8180,9 +8189,16 @@ def runtime_limits(*, remote_quota: bool = False) -> Dict[str, Dict[str, Any]]:
         # their local token/log snapshots remain intact.
         # Login state is local, so the default snapshot can say why (TRA-2762).
         gemini = _safe(lambda: empty_limits(reason=gemini_local_login_reason()))
+
+        def codex_login_reason() -> Optional[str]:
+            try:
+                home = active_codex_home()
+                return codex_local_login(home)[1] if home.is_dir() else None
+            except Exception:
+                return None  # A reason is never worth losing the snapshot over.
+
         if codex_fallback.get("status") == "not_configured" and not codex_fallback.get("quotas"):
-            home = active_codex_home()
-            reason = codex_local_login(home)[1] if home.is_dir() else None
+            reason = codex_login_reason()
             if reason:
                 codex_fallback = {**codex_fallback, "reason": reason}
         return {
