@@ -18,7 +18,7 @@ SCHEMA = "agentcat.usage-identity/v1"
 TOKEN_CLASSES = ("input", "output", "cacheRead", "cacheWrite5m", "cacheWrite1h")
 # A model name is the only free text in a record. Anything that could be a path
 # or a sentence is dropped.
-_MODEL_RE = re.compile(r"[A-Za-z0-9<][A-Za-z0-9._:<>\[\]-]{0,63}(/[A-Za-z0-9._:-]{1,63})?")
+_MODEL_RE = re.compile(r"[A-Za-z0-9<][A-Za-z0-9._:<>\[\]-]{0,63}")
 
 
 def opaque(kind: str, *parts: Any) -> str:
@@ -33,6 +33,7 @@ def make_record(
     source: str,
     machine: str,
     session: Optional[str],
+    request: Optional[str] = None,
     ids: Iterable[str] = (),
     event: Optional[List[Any]] = None,
     timestamp: Optional[str],
@@ -42,7 +43,8 @@ def make_record(
 ) -> Dict[str, Any]:
     """Build one record from raw identifiers, hashing every one of them.
 
-    ``ids`` are the provider's own message ids, preferred first. ``event`` is
+    ``request`` names one provider request: two different ones are never the
+    same usage. ``ids`` are other ids of the message, preferred first. ``event`` is
     what identifies a turn when the provider gives no id. With neither, a copy is
     still recognised by (session, timestamp, model, counts); without session or
     timestamp too, the record is ``unverifiable`` and is never summed.
@@ -51,6 +53,9 @@ def make_record(
     counts = {name: max(0, int(tokens.get(name) or 0)) for name in TOKEN_CLASSES}
     model = model if isinstance(model, str) and _MODEL_RE.fullmatch(model) else "unknown"
     keys = [opaque("message", provider, value) for value in ids if value]
+    request_key = opaque("request", provider, request) if request else None
+    if request_key:
+        keys.insert(0, request_key)
     basis = "provider_id"
     if not keys:
         basis = "fingerprint"
@@ -66,6 +71,7 @@ def make_record(
         "source": source,
         "machine": opaque("machine", machine),
         "session": opaque("session", provider, session) if session else None,
+        "request": request_key,
         "message": keys[0] if keys else None,
         "aliases": keys[1:],
         "identityBasis": basis,
@@ -89,18 +95,70 @@ def _rank(record: Dict[str, Any]):
     )
 
 
+def _keys(record: Dict[str, Any]):
+    return [(record["provider"], key) for key in [record["message"], *record.get("aliases", [])]]
+
+
+def _count_once(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One record per identity, whatever order they arrive in.
+
+    Records that name their request are grouped by it alone, so two requests
+    stay two even when they share a message id. A record without a request then
+    joins the request it shares another id with, or groups with its own kind.
+    """
+    requests: Dict[tuple, Dict[str, Any]] = {}
+    claimed: Dict[tuple, set] = {}
+    loose: List[Dict[str, Any]] = []
+    for record in records:
+        if not record.get("request"):
+            loose.append(record)
+            continue
+        group = (record["provider"], record["request"])
+        if group not in requests or _rank(record) > _rank(requests[group]):
+            requests[group] = record
+        for key in _keys(record):
+            claimed.setdefault(key, set()).add(group)
+
+    parent: Dict[tuple, tuple] = {}
+
+    def find(key):
+        while parent.setdefault(key, key) != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for record in loose:
+        first, *rest = _keys(record)
+        for key in rest:
+            parent[find(key)] = find(first)
+    components: Dict[tuple, List[Dict[str, Any]]] = {}
+    for record in loose:
+        components.setdefault(find(_keys(record)[0]), []).append(record)
+
+    alone: List[Dict[str, Any]] = []
+    for members in components.values():
+        hits = {group for record in members for key in _keys(record) for group in claimed.get(key, ())}
+        best = max(members, key=_rank)
+        if not hits:
+            alone.append(best)
+        elif len(hits) == 1:
+            group = hits.pop()
+            if _rank(best) > _rank(requests[group]):
+                requests[group] = best
+        # Several requests share the id: this is a copy of one of them.
+    return list(requests.values()) + alone
+
+
 def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     """Sum records from any number of machines, counting each identity once.
 
     The result states what was read (``coverage``). ``billedAmount`` is always
     null: local logs measure tokens, not invoices.
     """
-    groups: Dict[int, Dict[str, Any]] = {}  # group id -> the record that counts
-    members: Dict[int, set] = {}
-    owner: Dict[tuple, int] = {}
-    bases = {"provider_id": 0, "fingerprint": 0, "unverifiable": 0}
+    identified: List[Dict[str, Any]] = []
     seen_on: Dict[str, Dict[str, set]] = {}
-    read = duplicates = unverifiable = 0
+    bases = {"provider_id": 0, "fingerprint": 0, "unverifiable": 0}
+    read = unverifiable = 0
     for record in records:
         if record.get("schema") != SCHEMA:
             raise ValueError(f"unsupported usage record schema: {record.get('schema')!r}")
@@ -111,28 +169,16 @@ def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         if record.get("timestamp"):
             scope["times"].add(record["timestamp"])
         bases[record["identityBasis"]] += 1
-        if not record.get("message"):
+        if record.get("message"):
+            identified.append(record)
+        else:
             unverifiable += 1
-            continue
-        keys = {(record["provider"], key) for key in [record["message"], *record.get("aliases", [])]}
-        hits = sorted({owner[key] for key in keys if key in owner})
-        group = hits[0] if hits else read
-        best = record
-        # One record can carry both ids of two groups seen separately: join them.
-        for other in hits:
-            previous = groups.pop(other)
-            keys |= members.pop(other)
-            if _rank(previous) > _rank(best):
-                best = previous
-        duplicates += 1 if hits else 0
-        duplicates += max(0, len(hits) - 1)
-        groups[group], members[group] = best, keys
-        for key in keys:
-            owner[key] = group
+    counted = _count_once(identified)
+    duplicates = len(identified) - len(counted)
 
     totals = {name: 0 for name in TOKEN_CLASSES}
     providers: Dict[str, int] = {}
-    for record in groups.values():
+    for record in counted:
         for name in TOKEN_CLASSES:
             totals[name] += record["tokens"][name]
         providers[record["provider"]] = providers.get(record["provider"], 0) + sum(record["tokens"].values())
@@ -156,7 +202,7 @@ def merge(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "coverage": {
             "machines": machines,
             "recordsRead": read,
-            "recordsCounted": len(groups),
+            "recordsCounted": len(counted),
             "identityBasis": bases,
             "duplicatesRemoved": duplicates,
             "unverifiableExcluded": unverifiable,

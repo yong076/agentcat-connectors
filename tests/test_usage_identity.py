@@ -231,6 +231,28 @@ class ReviewCounterexampleTests(UsageIdentityCase):
         record = self.records("claude", self.write("a.jsonl", [line]), "laptop")[0]
         self.assertEqual(record["model"], "unknown")
 
+    def test_two_requests_sharing_a_message_id_are_both_summed(self) -> None:
+        lines = [claude_line(request="r1"), claude_line(request="r2", output=100)]
+        path = self.write("a.jsonl", lines + [claude_line(request=None)])
+        self.assertEqual(self.total("claude", path), 2 * CLAUDE_TOTAL + 50)
+
+    def test_copy_that_kept_only_the_line_uuid_still_matches(self) -> None:
+        full = self.write("a.jsonl", [dict(claude_line(), uuid="u1")])
+        bare = self.write("b.jsonl", [dict(claude_line(request=None, message=None), uuid="u1")])
+        self.assertEqual(self.total("claude", full, bare), CLAUDE_TOTAL)
+        self.assertEqual(self.total("claude", bare, full), CLAUDE_TOTAL)
+
+    def test_baseline_built_from_turn_counts_does_not_outrank_the_full_log(self) -> None:
+        full = self.write("full.jsonl", [META, token_count(1, total=100), token_count(2, last=10),
+                                         token_count(3, total=200)])
+        tail = self.write("tail.jsonl", [META, token_count(2, last=10), token_count(3, total=200)])
+        self.assertEqual(self.total("codex", full, tail), 200)
+
+    def test_relative_path_in_the_model_field_does_not_leave_the_record(self) -> None:
+        line = claude_line()
+        line["message"]["model"] = "private/customer.json"
+        self.assertEqual(self.records("claude", self.write("a.jsonl", [line]), "m")[0]["model"], "unknown")
+
     def test_codex_identity_is_reported_as_derived(self) -> None:
         path = self.write("a.jsonl", codex_lines())
         merged = identity.merge(self.records("codex", path, "laptop"))

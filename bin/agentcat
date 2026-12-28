@@ -10246,15 +10246,17 @@ def codex_session_token_raw_delta(
 CODEX_SESSION_FILES_MAX = 60000
 
 
-def _claude_identity_ids(obj: Dict[str, Any]) -> List[str]:
-    """Every id a Claude usage line states; a copy may state only some of them."""
-    ids = [f"{name}:{value}" for name, value in (
-        ("request", obj.get("requestId") or obj.get("request_id")),
+def _claude_identity_ids(obj: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+    """The request id and the other ids a Claude line states.
+
+    A copy may state only some of them, so all are kept.
+    """
+    request = obj.get("requestId") or obj.get("request_id")
+    others = [f"{name}:{value}" for name, value in (
         ("message", (obj.get("message") or {}).get("id")),
+        ("uuid", obj.get("uuid")),
     ) if isinstance(value, str) and value]
-    if not ids and isinstance(obj.get("uuid"), str) and obj["uuid"]:
-        ids = [f"uuid:{obj['uuid']}"]
-    return ids
+    return (request if isinstance(request, str) and request else None), others
 
 
 def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict[str, Any]]:
@@ -10272,6 +10274,7 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
     divergent = False
     inherited_tokens: Optional[int] = None
     repeats: Dict[str, int] = {}
+    saw_total = False
     with path.open("rb") as fh:
         for raw_line in fh:
             if not raw_line.endswith(b"\n"):
@@ -10290,10 +10293,11 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
                     continue
                 # Ids are global: resume and fork copy lines into a new session
                 # file, so the session must not be part of a message identity.
+                request, ids = _claude_identity_ids(obj)
                 records.append(usage_identity.make_record(
                     provider=provider, source="claude-journal", machine=machine,
                     session=str(obj.get("sessionId") or "").lower() or _session_identity(path),
-                    ids=_claude_identity_ids(obj), timestamp=timestamp, model=rec["model"],
+                    request=request, ids=ids, timestamp=timestamp, model=rec["model"],
                     tokens={"input": rec["input"], "output": rec["output"], "cacheRead": rec["cache_read"],
                             "cacheWrite5m": rec["cache_write_5m"], "cacheWrite1h": rec["cache_write_1h"]},
                 ))
@@ -10320,6 +10324,10 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
                 if forked and inherited_tokens is None and not had_baseline and \
                         _codex_states_counts(info.get("total_token_usage")):
                     inherited_tokens = int(inherited["input"]) + int(inherited["output"]) if inherited else 0
+                # A baseline built only from per-turn counts says nothing about
+                # what a lost head held.
+                anchored = saw_total or last_usage is not None
+                saw_total = saw_total or total_usage is not None
                 amounts = _codex_raw_delta_to_class_amounts(delta)
                 if amounts is None:
                     continue
@@ -10340,7 +10348,7 @@ def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict
                     model=model if model != "unknown" else normalized_model_name(info.get("model")) or "unknown",
                     tokens={"input": amounts["inputTokens"], "output": amounts["outputTokens"],
                             "cacheRead": amounts["cacheReadInputTokens"]},
-                    anchored=had_baseline or last_usage is not None,
+                    anchored=anchored,
                 ))
     return records
 

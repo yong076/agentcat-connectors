@@ -14,6 +14,7 @@ One provider message or turn. Numbers and SHA-256 identifiers only.
 | `source` | reader that produced it: `claude-journal`, `codex-rollout` |
 | `machine` | hash of a caller-chosen, stable machine id |
 | `session` | hash of the provider session id |
+| `request` | hash of the provider request id, or `null` |
 | `message`, `aliases` | identities of the message; `message` is `null` if unverifiable |
 | `anchored` | false when the counts may include earlier, unseen turns |
 | `identityBasis` | `provider_id`, `fingerprint` or `unverifiable` |
@@ -21,12 +22,13 @@ One provider message or turn. Numbers and SHA-256 identifiers only.
 
 ## Identity
 
-Records match on `(provider, any of message + aliases)`. `machine` and `source`
+Records match on `(provider, any of message + aliases)`, except that two different
+request ids are always two records. `machine` and `source`
 are provenance only, so a copied log collapses into one record.
 
 | Reader | Derived from | `identityBasis` |
 |---|---|---|
-| Claude | `requestId` and `message.id`, both kept, so a copy that states only one still matches; else the line's `uuid`. The session is left out: resume and fork copy lines into new session files. | `provider_id` |
+| Claude | `requestId`, `message.id` and the line's `uuid`, all kept, so a copy that states only some still matches. The session is left out: resume and fork copy lines into new session files. | `provider_id` |
 | Codex | session id (`session_meta` first, file name second), timestamp and the line's running total; without a total, the per-turn counts and their order. Deltas come from the same function and fork bookkeeping as the local reader. | `fingerprint` |
 | Claude with no id at all | session, timestamp, model and counts | `fingerprint` |
 | No id, and no session or timestamp | nothing: reported in coverage, never summed | `unverifiable` |
@@ -53,6 +55,9 @@ of a person's usage is in the total.
   cloud sessions that leave no local log; deleted logs.
 - A Codex copy that lost its head, with no other copy to correct it, is counted
   with the running total it starts at.
+- Codex turns with no running total are told apart by order. Two partial copies
+  that start at different turns and hold equal turns at the same timestamp can
+  be folded together.
 - Records are per message, so merge has to run where all of them are available.
   This contract adds no upload, sync or CLI command.
 - A Claude line with neither `requestId` nor `message.id` is deduplicated here by
