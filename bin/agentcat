@@ -5952,7 +5952,7 @@ def provider_instances_snapshot_with_completeness(
         elif (other is not None and row["limits"].get("reason") == "usage_unavailable" and not strength(row)[1]
                 and (other.get("limits") or {}).get("reason") == "not_applicable"):
             # "This account has no quota" explains an empty answer (TRA-2762).
-            row.update(limits=other["limits"], status="connected", tracked=True)
+            row.update(limits={**row["limits"], **other["limits"]}, status="connected", tracked=True)
     probed_ids = {row["id"] for row in probed}
     rows = [row for row in rows if row.get("providerID") not in probed_providers and row["id"] not in probed_ids]
     complete_providers -= probed_providers
@@ -7355,6 +7355,8 @@ def fetch_code_assist_quota(access_token: str, project_id: str = "") -> Tuple[Di
 
 def gemini_local_login_reason() -> Optional[str]:
     """Why Gemini has no quota, judged from its local files only (TRA-2762)."""
+    if os.environ.get("GEMINI_CLI_HOME"):
+        return None  # Another profile is in use; the default home cannot speak for it.
     auth_type = read_gemini_auth_type(own_only=True)
     if auth_type != "oauth-personal":
         # API-key and Vertex logins have no Code Assist quota.

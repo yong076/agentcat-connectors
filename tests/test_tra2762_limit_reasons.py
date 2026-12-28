@@ -38,7 +38,7 @@ class LimitReasonTestCase(unittest.TestCase):
         assert_sandboxed(agentcat, self.home, self.agentcat_home)
         self.env = patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
         self.env.start()
-        for name in ("GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI", "GEMINI_API_KEY"):
+        for name in ("GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI", "GEMINI_API_KEY", "GEMINI_CLI_HOME"):
             os.environ.pop(name, None)
         self.network = patch.object(
             agentcat.urllib.request,
@@ -197,6 +197,11 @@ class GeminiLimitReasonTests(LimitReasonTestCase):
     def test_api_key_in_the_environment_needs_no_settings_file(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
             self.assertEqual(agentcat.gemini_local_login_reason(), "not_applicable")
+
+    def test_a_separate_gemini_profile_is_not_judged_by_the_default_home(self):
+        self.write_settings("oauth-personal")
+        with patch.dict(os.environ, {"GEMINI_CLI_HOME": str(self.home / "profile")}):
+            self.assertIsNone(agentcat.gemini_local_login_reason())
 
     def test_gemini_never_set_up_stays_reasonless(self):
         with patch.object(agentcat, "read_gemini_auth_type", return_value=None):
