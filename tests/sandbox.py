@@ -78,6 +78,8 @@ def _redirect(home: Path, agentcat_home: Path) -> dict:
         "PROVIDER_INSTANCE_SECRET": agentcat_home / "provider-instance.key",
         "JOURNAL_CURSOR_FILE": agentcat_home / "jsonl-cursor.json",
         "CODEX_SESSIONS_CURSOR_FILE": agentcat_home / "codex-sessions-cursor.json",
+        "CLAUDE_SOURCE_MEMO_FILE": agentcat_home / "claude-source-memo.json",
+        "ANTIGRAVITY_MEMO_FILE": agentcat_home / "antigravity-memo.json",
         "CODEX_USAGE_BREAKDOWN_CACHE": agentcat_home / "codex-usage-breakdown-cache.json",
         "CLAUDE_CONFIG_DIR": home / ".claude",
         "CLAUDE_PROJECTS_DIR": home / ".claude" / "projects",
@@ -138,7 +140,10 @@ def redirect_module_paths(module, home: Path, agentcat_home: Path) -> dict:
         setattr(module, name, sandboxed)
     if hasattr(module, "_HOME_CANDIDATES_KEY"):
         module._HOME_CANDIDATES_KEY = None
+        module._HOME_CANDIDATES_SCANNED = False
         module._HOME_USAGE_CURSORS.clear()
+    if hasattr(module, "_ACTIVITY_LAST_GOOD"):
+        module._ACTIVITY_LAST_GOOD = None
     assert_sandboxed(module, home, agentcat_home)
     return originals
 

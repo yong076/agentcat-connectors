@@ -118,6 +118,165 @@ class AutoHomeDiscoveryTests(HomeDiscoveryTestCase):
         self.assertEqual(states[agentcat.HOME / ".codex"], "tracked")
         self.assertFalse(agentcat._HOME_CANDIDATES_COMPLETE)
 
+    def test_sessions_of_another_tool_are_not_walked(self):
+        # Three such homes took 10 s of a 15 s budget, so no scan ever finished.
+        self._codex_session(agentcat.HOME / ".codex", UUID_A)
+        self._codex_session(agentcat.HOME / ".grok", UUID_B)
+        signatures = agentcat.home_signatures
+        with patch.object(signatures, "bounded_session_inventory", wraps=signatures.bounded_session_inventory) as walk:
+            candidates = {c["path"].name: c for c in agentcat._discover_provider_homes(force=True)["codex"]}
+        self.assertEqual({call.args[0].name for call in walk.call_args_list}, {".codex"})
+        self.assertEqual((candidates[".grok"]["state"], candidates[".grok"]["stats"]["files"]), ("foreign", 0))
+        self.assertEqual(candidates[".codex"]["stats"]["files"], 1)
+
+    def test_a_first_scan_that_ran_out_of_time_is_repeated_soon(self):
+        auto = agentcat.HOME / ".codex-2"
+        self._codex_session(auto, UUID_A)
+        def paths(after):
+            agentcat._HOME_CANDIDATES_AT -= after
+            return {c["path"] for c in agentcat._discover_provider_homes()["codex"]}
+        with patch.object(agentcat, "HOME_DISCOVERY_TIME_BUDGET_SECONDS", 0):
+            self.assertNotIn(auto, paths(after=0))
+        too_early = patch.object(agentcat, "_scan_provider_homes", side_effect=AssertionError("too early"))
+        with too_early:
+            self.assertNotIn(auto, paths(after=agentcat.HOME_DISCOVERY_RETRY_SECONDS - 10))
+        self.assertIn(auto, paths(after=10))
+        # With a good scan to fall back on, the usual ten minutes apply.
+        with patch.object(agentcat, "HOME_DISCOVERY_TIME_BUDGET_SECONDS", 0):
+            self.assertIn(auto, paths(after=agentcat.HOME_DISCOVERY_CACHE_TTL_SECONDS))
+        with too_early:
+            self.assertIn(auto, paths(after=agentcat.HOME_DISCOVERY_RETRY_SECONDS))
+
+    def run_probes(self, claude=None, codex=None, orca=None, copilot=None):
+        """One round of account checks; every CLI is a fake. Returns the rows an app sees."""
+        unknown = lambda home, *_, **__: {"status": "error", "homeKey": agentcat.cli_probe.home_key(home), "windows": [], "fetchedAt": 0}
+        with patch.object(agentcat.cli_probe, "probe_claude_home", side_effect=claude or unknown), \
+             patch.object(agentcat.cli_probe, "probe_codex_home", side_effect=codex or unknown), \
+             patch.object(agentcat.cli_probe, "probe_copilot", side_effect=copilot or (lambda: [])), \
+             patch.object(agentcat, "_resolve_cli_binary", side_effect=lambda names, *_: "/fixture/gh" if names == ("gh",) and copilot else None), \
+             patch.object(agentcat, "ORCA_ACCOUNTS_ENABLED", orca is not None), \
+             patch.object(agentcat, "orca_account_cli", return_value="/fixture/orca"), \
+             patch.object(agentcat, "_orca_account_list", side_effect=orca), \
+             patch.object(agentcat, "probe_antigravity", return_value=None):
+            agentcat.write_json_atomic(agentcat.CLI_PROBE_CACHE, agentcat.run_cli_probes())
+        return {row["label"]: row for row in agentcat.cli_probe_provider_instances()}
+
+    def failing(self, provider, native, reason="cli_timeout"):
+        return lambda home, *_, **__: {**self.probe_row(provider, home, native), "status": "error", "reason": reason, "windows": []}
+
+    def aged(self, seconds):
+        raw = agentcat.read_json(agentcat.CLI_PROBE_CACHE)
+        for row in raw["results"]:
+            row["fetchedAt"] -= seconds
+        agentcat.write_json_atomic(agentcat.CLI_PROBE_CACHE, raw)
+
+    def test_one_failed_check_keeps_the_account_and_its_real_age(self):
+        for provider in ("codex", "claude"):
+            with self.subTest(provider):
+                home = agentcat.HOME / f".{provider}"
+                if provider == "codex":
+                    self._codex_auth(home, "one")
+                else:
+                    self._claude_journal(home, UUID_A)
+                    self.account(home, "one")
+                (row,) = self.run_probes(**{provider: lambda h, *_, **__: self.probe_row(provider, h, "one")}).values()
+                self.assertFalse(row["limits"]["stale"])
+                self.aged(3600)
+                (kept,) = self.run_probes(**{provider: self.failing(provider, "one")}).values()
+                self.assertEqual(kept["id"], row["id"])
+                self.assertEqual(kept["limits"]["quotas"], row["limits"]["quotas"])
+                self.assertTrue(kept["limits"]["stale"])
+                # An ended login is an answer, not a failure: no numbers.
+                ended = self.run_probes(**{provider: self.failing(provider, "one", "cli_login_expired")})
+                self.assertEqual([r["limits"]["quotas"] for r in ended.values()], [] if provider == "codex" else [[]])
+                agentcat.CLI_PROBE_CACHE.unlink()
+
+    def test_a_home_the_scan_did_not_reach_keeps_its_account(self):
+        work, private = agentcat.HOME / ".codex-2", agentcat.HOME / ".codex-3"
+        for home, native in ((agentcat.HOME / ".codex", "main"), (work, "work"), (private, "private")):
+            self._codex_auth(home, native)
+            self._codex_session(home, {"main": UUID_A, "work": UUID_B, "private": UUID_C}[native])
+        names = {agentcat.HOME / ".codex": "main", work: "work", private: "private"}
+        probe = lambda home, *_, **__: self.probe_row("codex", home, names[home])
+        everyone = {agentcat.provider_instance_id("codex", f"native:{n}") for n in names.values()}
+        self.assertEqual({r["id"] for r in self.run_probes(codex=probe).values()}, everyone)
+        # The daemon restarts on a busy machine: nothing remembered, no time to look.
+        agentcat._HOME_CANDIDATES_KEY, agentcat._HOME_CANDIDATES_VALUE = None, {}
+        with patch.object(agentcat, "HOME_DISCOVERY_TIME_BUDGET_SECONDS", 0):
+            self.assertEqual({r["id"] for r in self.run_probes(codex=probe).values()}, everyone)
+            # The user's own choice still counts at once.
+            agentcat.write_agentcat_settings({"homes": {"codex": {"excluded": [str(private)]}}})
+            agentcat._HOME_CANDIDATES_KEY, agentcat._HOME_CANDIDATES_VALUE = None, {}
+            self.assertNotIn(agentcat.provider_instance_id("codex", "native:private"),
+                             {r["id"] for r in self.run_probes(codex=probe).values()})
+        # A finished scan that no longer finds the home is evidence that it is gone.
+        shutil.rmtree(work)
+        agentcat._HOME_CANDIDATES_KEY = None
+        self.assertEqual({r["id"] for r in self.run_probes(codex=probe).values()},
+                         {agentcat.provider_instance_id("codex", "native:main")})
+
+    def test_an_account_signed_in_only_in_orca_is_not_shown_as_signed_out(self):
+        default = agentcat.HOME / ".claude"
+        self._claude_journal(default, UUID_A)
+        identity = {"oauthAccount": {"accountUuid": "main", "emailAddress": "main@example.test"}}
+        (default / ".claude.json").write_text(json.dumps(identity))
+        profile = agentcat.HOME / "Library/Application Support/orca/claude-profiles/p-1/home"
+        profile.mkdir(parents=True)
+        (profile / ".claude.json").write_text(json.dumps(identity))
+        now = int(time.time())
+        payload = {"ok": True, "result": {
+            "claude": {"accounts": [{"id": "p-1", "email": "main@example.test", "managedAuthRuntime": "host", "home": str(profile)}]},
+            "rateLimits": {"claude": {
+                "weekly": {"usedPercent": 57, "windowMinutes": 10080, "resetsAt": (now + 86400) * 1000},
+                "status": "ok", "updatedAt": now * 1000, "usageMetadata": {"authProvenance": "profile:p-1"}}}}}
+        signed_out = lambda home, *_, **__: {**self.failing("claude", "main", "cli_login_expired")(home), "email": "main@example.test"}
+        (row,) = self.run_probes(claude=signed_out, orca=lambda *_: payload).values()
+        self.assertEqual((row["limits"]["weeklyUsedPercent"], row["limits"]["stale"], row["account"]["email"]),
+                         (57.0, False, "main@example.test"))
+        # A busy Orca does not sign the account out; its numbers just get old.
+        self.aged(1200)
+        def busy(*_):
+            raise agentcat.subprocess.TimeoutExpired("orca", 90)
+        (kept,) = self.run_probes(claude=signed_out, orca=busy).values()
+        self.assertEqual((kept["id"], kept["limits"]["weeklyUsedPercent"], kept["limits"]["stale"]), (row["id"], 57.0, True))
+        # The account's own CLI home answers again: that answer wins.
+        live = lambda home, *_, **__: {**self.probe_row("claude", home, "main"), "email": "main@example.test"}
+        (own,) = self.run_probes(claude=live, orca=lambda *_: payload).values()
+        self.assertEqual(own["limits"]["quotas"][0]["usedPercent"], 5)
+        # Signed out everywhere: say so.
+        payload["result"]["claude"]["accounts"] = []
+        (gone,) = self.run_probes(claude=signed_out, orca=lambda *_: payload).values()
+        self.assertEqual((gone["limits"]["quotas"], gone["limits"]["reason"]), ([], "cli_login_expired"))
+
+    def test_a_folder_nobody_signed_in_to_is_not_an_account(self):
+        nobody = {"status": "error", "reason": "cli_login_expired", "email": None, "accountID": None}
+        default, found, adopted = (agentcat.HOME / name for name in (".claude", ".claude-2", ".claude-3"))
+        for home, session in ((default, UUID_A), (found, UUID_B), (adopted, UUID_C)):
+            self._claude_journal(home, session)
+            (home / ".claude.json").write_text('{"userID": "u"}')
+        self._adopt("claude", adopted)
+        probed = []
+        def signed_out(home, *_, **__):
+            probed.append(home.name)
+            return {**self.probe_row("claude", home, "none"), **nobody, "windows": []}
+        rows = self.run_probes(claude=signed_out)
+        self.assertEqual(sorted(probed), [".claude", ".claude-2", ".claude-3"])
+        # The default home and the one the user added still say that a login is missing.
+        shown = {row["homeKey"] for row in agentcat.read_json(agentcat.CLI_PROBE_CACHE)["results"]}
+        self.assertEqual(shown, {agentcat.cli_probe.home_key(home) for home in (default, adopted)})
+        self.assertEqual({row["limits"]["reason"] for row in rows.values()}, {"cli_login_expired"})
+        # Once somebody signs in there, it is an account like any other.
+        self.run_probes(claude=lambda home, *_, **__: self.probe_row("claude", home, home.name))
+        self.assertEqual(len(agentcat.read_json(agentcat.CLI_PROBE_CACHE)["results"]), 3)
+
+    def test_copilot_accounts_stay_when_gh_does_not_answer(self):
+        rows = [{**self.probe_row("copilot", Path("gh") / name, name)} for name in ("one", "two")]
+        self.assertEqual(len(self.run_probes(copilot=lambda: rows)), 2)
+        def busy():
+            raise agentcat.subprocess.TimeoutExpired("gh", 10)
+        self.assertEqual(len(self.run_probes(copilot=busy)), 2)
+        self.assertEqual(self.run_probes(copilot=lambda: []), {})
+
     def test_explicit_remote_homes_still_read_while_auto_homes_are_skipped(self):
         signatures = agentcat.home_signatures
         default = agentcat.HOME / ".codex"

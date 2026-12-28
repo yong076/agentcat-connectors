@@ -198,6 +198,57 @@ class SnapshotHTTPCacheTests(unittest.TestCase):
             self.assertEqual(self.get()["activity"]["status"], "ok")
             self.assertEqual(sample.call_count, 2)
 
+    def test_a_slow_failed_scan_finds_the_list_a_faster_one_stored(self):
+        clock = [100.0]
+        good = {"status": "ok", "processCount": 2, "processes": [{"pid": 1}, {"pid": 2}]}
+        def slow_failure():
+            with patch.object(agentcat, "terminal_activity_snapshot", return_value=dict(good)):
+                clock[0] = 105.0
+                agentcat.current_activity_snapshot()["processes"].clear()  # Callers edit what they get.
+            clock[0] = 110.0
+            return {"status": "error", "processCount": 0, "processes": []}
+        with patch.object(agentcat, "_activity_monotonic", side_effect=lambda: clock[0]), \
+             patch.object(agentcat, "terminal_activity_snapshot", side_effect=slow_failure):
+            kept = agentcat.current_activity_snapshot()
+        self.assertEqual((kept["status"], kept["stale"], len(kept["processes"])), ("ok", True, 2))
+
+    def test_failed_scan_serves_the_last_complete_list_then_the_error(self):
+        # Under load `ps` passed its limit and the reply said 0 agents while 50 ran.
+        self.refresh_patch.stop()
+        agentcat.publish_http_snapshot({"providers": {}, "activity": {"status": "old"}})
+        clock = [0.0]
+        good = {"status": "ok", "updatedAt": "2026-12-28T04:49:54Z", "processCount": 2, "processes": [{"pid": 1}, {"pid": 2}]}
+        failed = {"status": "error", "error": "timed out", "updatedAt": "later", "processCount": 0, "processes": []}
+        with patch.object(agentcat, "_activity_monotonic", side_effect=lambda: clock[0]), \
+             patch.object(agentcat, "local_session_summary", return_value={"waiting": 0}), \
+             patch.object(agentcat, "terminal_activity_snapshot", side_effect=lambda: dict(good)) as scan:
+            def served(at):
+                clock[0] = at
+                self.get()
+                self.wait_refresh()
+                return self.get()["activity"]
+            self.assertNotIn("stale", served(0))
+            scan.side_effect = lambda: dict(failed)
+            for at in (3, 600):
+                kept = served(at)
+                self.assertEqual((kept["status"], kept["processCount"], kept["updatedAt"], kept["stale"]),
+                                 ("ok", 2, good["updatedAt"], True))
+            self.assertEqual(served(603)["status"], "error")
+            scan.side_effect = lambda: dict(good)
+            self.assertNotIn("stale", served(606))
+
+    def test_no_reply_may_be_stored_by_the_client(self):
+        # URLSession's shared cache wrote every polled snapshot to disk.
+        agentcat.publish_http_snapshot({"providers": {}, "activity": {"status": "ok"}})
+        for path in ("/healthz", "/v1/snapshot", "/v1/snapshot?sections=activity", "/v1/version", "/nope"):
+            with self.subTest(path):
+                try:
+                    response = urllib.request.urlopen(f"http://127.0.0.1:{self.server.server_port}{path}", timeout=2)
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response:
+                    self.assertEqual(response.headers.get_all("Cache-Control"), ["no-store"])
+
     def test_non_activity_section_does_not_trigger_scan(self):
         self.refresh_patch.stop()
         agentcat.publish_http_snapshot({"providers": {}, "activity": {"status": "old"}})

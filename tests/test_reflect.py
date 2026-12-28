@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -2006,6 +2007,9 @@ class SchedulerTests(ReflectTestCase):
             self.assertFalse(agentcat.reflect_daemon_idle())
         with patch.object(agentcat, "terminal_activity_snapshot", side_effect=RuntimeError("ps failed")):
             self.assertFalse(agentcat.reflect_daemon_idle())
+        # What a timed-out `ps` really returns: a busy machine is not an idle one.
+        with patch.object(agentcat, "terminal_activity_snapshot", return_value={"status": "error", "motionStage": "sleeping"}):
+            self.assertFalse(agentcat.reflect_daemon_idle())
 
     def test_run_daemon_writes_default_config_and_starts_scheduler(self):
         started = []
@@ -2029,6 +2033,7 @@ class SchedulerTests(ReflectTestCase):
 
             return T()
 
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
         with patch.object(agentcat, "ThreadingHTTPServer", FakeServer), \
                 patch.object(agentcat.threading, "Thread", side_effect=fake_thread), \
                 patch.object(agentcat, "prune_events"), \
@@ -2040,6 +2045,8 @@ class SchedulerTests(ReflectTestCase):
         self.assertEqual(code, 0)
         self.assertIn(agentcat.reflect_scheduler_loop, started)
         self.assertFalse(json.loads(agentcat.REFLECT_CONFIG_FILE.read_text())["enabled"])
+        # Web replies must get a turn while other threads parse history.
+        self.assertLessEqual(sys.getswitchinterval(), 0.001)
 
 
 # ---------------------------------------------------------------------------

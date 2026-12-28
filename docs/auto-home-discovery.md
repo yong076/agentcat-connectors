@@ -55,11 +55,16 @@ An explicit exclusion still wins. Classification evidence remains visible.
 
 Discovery is cached for ten minutes. At most 32 automatically discovered homes
 are classified; default/env/adopted homes do not consume this cap. Collection,
-classification, inventory and mirror comparison share one five-second deadline.
+classification, inventory and mirror comparison share one 30-second deadline.
+Sessions of a foreign home are never read, so they are not counted either: its
+file count stays 0.
 Collection additionally stops after two seconds; classification additionally
 stops after 250 ms per home. An exhausted global deadline keeps the last good
 scan and marks the inventory non-authoritative. Explicit adoptions/exclusions
-still take effect in this fallback without candidate filesystem IO.
+still take effect in this fallback without candidate filesystem IO. Until a scan
+has finished once, for example right after a restart, the next one starts after
+two minutes instead of ten. Accounts of homes that an unfinished scan did not
+reach keep their last quota numbers and their real age, for at most a day.
 
 Automatic discovery checks cached OS mount metadata before stat/scandir and
 skips network, non-local and unknown filesystems, including nested mounts,

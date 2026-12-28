@@ -241,6 +241,8 @@ CLAUDE_STATUSLINE_MIN_INTERVAL_SECONDS = 15
 CLAUDE_STATUSLINE_DUPLICATE_INTERVAL_SECONDS = 30
 JOURNAL_CURSOR_FILE = AGENTCAT_HOME / "jsonl-cursor.json"
 CODEX_SESSIONS_CURSOR_FILE = AGENTCAT_HOME / "codex-sessions-cursor.json"
+CLAUDE_SOURCE_MEMO_FILE = AGENTCAT_HOME / "claude-source-memo.json"
+ANTIGRAVITY_MEMO_FILE = AGENTCAT_HOME / "antigravity-memo.json"
 # Bump whenever a counting bug means the *persisted rollups* are wrong, not just
 # the code that produced them. The cursor stores accumulated totals plus a
 # per-file byte offset, so a file already read to EOF is never re-parsed — a
@@ -274,7 +276,7 @@ COPILOT_ACCOUNTING_STATE_VERSION = 2
 OPENCODE_ACCOUNTING_STATE_VERSION = 1
 PROJECT_DAILY_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PROJECT_COST_CLASS_KEYS = ("input", "output", "cacheRead", "cacheWrite")
-CONNECTOR_VERSION = os.environ.get("AGENTCAT_CONNECTOR_VERSION", "26.47.2")
+CONNECTOR_VERSION = os.environ.get("AGENTCAT_CONNECTOR_VERSION", "26.53.0")
 SCHEMA_VERSION = 4
 CONTRACT_VERSION = 1
 WINDOWS_TASK_NAME = "AgentCatD"
@@ -1555,15 +1557,19 @@ HOME_DISCOVERY_MAX_CANDIDATES = 32
 HOME_DISCOVERY_FILE_CAP = 50000
 HOME_DISCOVERY_CACHE_TTL_SECONDS = 600
 # Runs at most once per 10-minute cache in the 60 s background refresh loop and
-# keeps the last good result when exceeded. 4.6 s on the owner's Mac (14 large
-# homes); slower machines and CI runners exceeded the earlier 5 s.
-HOME_DISCOVERY_TIME_BUDGET_SECONDS = 15.0
+# keeps the last good result when exceeded. 5-7 s on the owner's Mac when it is
+# calm; the earlier 15 s ran out on every scan once other tools' homes grew.
+HOME_DISCOVERY_TIME_BUDGET_SECONDS = 30.0
+# Right after a start there is no good result to keep, and only the default homes
+# are known. Look again soon instead of hiding every other account for ten minutes.
+HOME_DISCOVERY_RETRY_SECONDS = 120
 HOME_DISCOVERY_LAUNCHER_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _HOME_CANDIDATES_LOCK = threading.RLock()
 _HOME_CANDIDATES_VALUE: Dict[str, List[Dict[str, Any]]] = {}
 _HOME_CANDIDATES_KEY: Any = None
 _HOME_CANDIDATES_AT = 0.0
 _HOME_CANDIDATES_COMPLETE = True
+_HOME_CANDIDATES_SCANNED = False  # The value comes from a finished scan, this one or an earlier one.
 _HOME_CANDIDATES_SCOPE: Any = None
 _HOME_USAGE_CURSORS: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 
@@ -1772,7 +1778,9 @@ def _home_discovery_fallback(settings, previous):
         for key, (path, source) in explicit.items():
             candidate = by_path.get(key)
             if candidate is None:
-                candidate = {"path": path, "id": hashlib.sha256(key.encode()).hexdigest()[:12],
+                # The id a finished scan gives, except for a symlinked home. Not
+                # `key`: on Windows that is lowercase.
+                candidate = {"path": path, "id": hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:12],
                              "source": source, "sources": [source], "launchers": [], "exists": False,
                              "state": "tracked", "tracked": True, "excluded": False,
                              "evidence": ["scan.budget"], "identity": {},
@@ -1788,21 +1796,25 @@ def _home_discovery_fallback(settings, previous):
 
 def _discover_provider_homes(force: bool = False) -> Dict[str, List[Dict[str, Any]]]:
     global _HOME_CANDIDATES_VALUE, _HOME_CANDIDATES_KEY, _HOME_CANDIDATES_AT, _HOME_CANDIDATES_COMPLETE, _HOME_CANDIDATES_SCOPE
+    global _HOME_CANDIDATES_SCANNED
     settings = agentcat_settings()
     scope = (str(HOME), str(AGENTCAT_HOME))
     cache_key = (str(HOME), str(AGENTCAT_HOME), repr(settings.get("homes")),
                  tuple(os.environ.get(spec["envVar"]) for spec in PROVIDER_HOME_SPECS.values()))
     deadline = time.monotonic() + HOME_DISCOVERY_TIME_BUDGET_SECONDS
     with _HOME_CANDIDATES_LOCK:
-        if not force and cache_key == _HOME_CANDIDATES_KEY and time.monotonic() - _HOME_CANDIDATES_AT < HOME_DISCOVERY_CACHE_TTL_SECONDS:
+        ttl = HOME_DISCOVERY_CACHE_TTL_SECONDS if _HOME_CANDIDATES_SCANNED else HOME_DISCOVERY_RETRY_SECONDS
+        if not force and cache_key == _HOME_CANDIDATES_KEY and time.monotonic() - _HOME_CANDIDATES_AT < ttl:
             return _HOME_CANDIDATES_VALUE
         try:
             grouped, complete = _scan_provider_homes(settings, deadline)
             if time.monotonic() >= deadline:
                 raise home_signatures.DiscoveryTimeout()
+            _HOME_CANDIDATES_SCANNED = True
         except (home_signatures.DiscoveryTimeout, OSError):
-            previous = _HOME_CANDIDATES_VALUE if scope == _HOME_CANDIDATES_SCOPE else {}
-            grouped = _home_discovery_fallback(settings, previous)
+            same_scope = scope == _HOME_CANDIDATES_SCOPE
+            _HOME_CANDIDATES_SCANNED = _HOME_CANDIDATES_SCANNED and same_scope
+            grouped = _home_discovery_fallback(settings, _HOME_CANDIDATES_VALUE if same_scope else {})
             complete = False
         _HOME_CANDIDATES_VALUE, _HOME_CANDIDATES_KEY = grouped, cache_key
         _HOME_CANDIDATES_AT = time.monotonic()
@@ -1899,7 +1911,9 @@ def _scan_provider_homes(settings, deadline):
                 }
                 candidate["_explicit"] = trusted
                 candidate["_priority"] = source_priority(row)
-                if exists:
+                # Another tool's sessions are never read, so counting them is waste:
+                # three such homes took 10 s of a 15 s budget and hid real accounts.
+                if exists and state != "foreign":
                     inventory = home_signatures.bounded_session_inventory(path, spec["usageGlobs"], fs=candidate_fs, deadline=deadline)
                     candidate["stats"] = inventory["stats"]
                     candidate["_sessionIds"] = inventory["sessions"]
@@ -3576,7 +3590,7 @@ def write_json_atomic(path: Path, payload: Any) -> None:
         with tmp_path.open("w", encoding="utf-8") as fh:
             # Snapshot readers do not need whitespace for years of usage history.
             json.dump(payload, fh, ensure_ascii=False, sort_keys=True,
-                      **({"separators": (",", ":")} if path == LATEST_SNAPSHOT else {"indent": 2}))
+                      **({"separators": (",", ":")} if path in (LATEST_SNAPSHOT, CLAUDE_SOURCE_MEMO_FILE, ANTIGRAVITY_MEMO_FILE) else {"indent": 2}))
             fh.write("\n")
         # Lock down private state files (snapshot, caches, update channel/state) to
         # owner-only before publishing. External configs (e.g. ~/.gemini) keep their
@@ -5365,7 +5379,11 @@ def codex_managed_connection_limits(row: Dict[str, Any]) -> Dict[str, Any]:
 # Only normalized, privacy-safe rows are cached, never Orca's raw account list.
 ORCA_ACCOUNTS_ENABLED = True
 ORCA_ACCOUNTS_TTL_SECONDS = 60
-ORCA_ACCOUNTS_TIMEOUT_SECONDS = 2
+# Orca 1.4.320 needs 2.1-2.3 s for this list on the owner's Mac (p99 4.2 s, slowest
+# 8.7 s in 1,479 logged calls), so the earlier 2 s limit cut off almost every answer.
+ORCA_ACCOUNTS_TIMEOUT_SECONDS = 5
+# The account-check thread can wait longer. A hung Orca holds the call for 60 s.
+ORCA_PROBE_TIMEOUT_SECONDS = 20
 _ORCA_ACCOUNTS_LOCK = threading.Lock()
 _ORCA_ACCOUNTS_CACHE: List[Dict[str, Any]] = []
 _ORCA_ACCOUNTS_CHECKED_AT: Optional[float] = None
@@ -5814,10 +5832,14 @@ def orca_claude_instances_from_accounts(payload: Any, now: Optional[float] = Non
     return sorted(instances, key=lambda row: (not row["active"], row["id"]))
 
 
+def orca_accounts_enabled() -> bool:
+    return ORCA_ACCOUNTS_ENABLED and os.environ.get("AGENTCAT_ORCA_ACCOUNTS", "1").lower() not in ("0", "false", "off")
+
+
 def orca_claude_provider_instances() -> List[Dict[str, Any]]:
     """Optional, failure-isolated read bridge. Never starts Orca or refreshes auth."""
     global _ORCA_ACCOUNTS_CHECKED_AT, _ORCA_ACCOUNTS_CACHE
-    if not ORCA_ACCOUNTS_ENABLED or os.environ.get("AGENTCAT_ORCA_ACCOUNTS", "1").lower() in ("0", "false", "off"):
+    if not orca_accounts_enabled():
         return []
     with _ORCA_ACCOUNTS_LOCK:
         now = time.monotonic()
@@ -5827,15 +5849,7 @@ def orca_claude_provider_instances() -> List[Dict[str, Any]]:
         try:
             executable = orca_account_cli()
             if executable:
-                completed = subprocess.run(
-                    [executable, "account", "list", "--json"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    timeout=ORCA_ACCOUNTS_TIMEOUT_SECONDS, check=True,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-                if len(completed.stdout) > 2 * 1024 * 1024:
-                    raise ValueError("orca_account_list_too_large")
-                rows = orca_claude_instances_from_accounts(json.loads(completed.stdout))
+                rows = orca_claude_instances_from_accounts(_orca_account_list(executable, ORCA_ACCOUNTS_TIMEOUT_SECONDS))
         except (OSError, ValueError, subprocess.SubprocessError):
             # Raw exceptions can contain CLI stdout, paths, emails, or auth errors.
             # Clear rows rather than presenting a previous account selection as live.
@@ -5864,15 +5878,30 @@ def provider_instances_snapshot_with_completeness(
     resolved_limits = limits_by_provider if isinstance(limits_by_provider, dict) else {}
     codex_rows, codex_complete = codex_provider_instances_with_completeness(resolved_limits.get("codex"))
     complete_providers = {"codex"} if codex_complete else set()
-    rows = codex_rows + orca_claude_provider_instances()
     # What each CLI says about its own home wins: borrowed Orca/managed rows
     # for the same provider showed other accounts' numbers (both Codex rows
     # at 100% while one home had 0% used). They stay on /v1/connections.
     probed = cli_probe_provider_instances()
     probed_providers = {row["providerID"] for row in probed if row["limits"].get("quotas")}
-    if probed_providers:
-        rows = [row for row in rows if row.get("providerID") not in probed_providers]
-        complete_providers -= probed_providers
+    # The Orca bridge starts a process; skip it when its rows would be dropped.
+    rows = codex_rows + ([] if "claude" in probed_providers else orca_claude_provider_instances())
+
+    def strength(row: Dict[str, Any]) -> Tuple[bool, bool]:
+        limits = row.get("limits") or {}
+        return bool(limits.get("quotas") and not limits.get("stale")), bool(limits.get("quotas"))
+
+    # A failed check keeps its old numbers. When the same verified account has a
+    # live reading of its own, show that one under the row's usual name.
+    borrowed = {row["id"]: row for row in rows}
+    for row in probed:
+        other = borrowed.get(row["id"])
+        # Only a live reading may speak for an account whose login ended here.
+        ended = row["limits"].get("reason") in ("unauthorized", "cli_login_expired")
+        if other is not None and strength(other) > strength(row) and (strength(other)[0] or not ended):
+            row.update(limits=other["limits"], status="connected", tracked=True)
+    probed_ids = {row["id"] for row in probed}
+    rows = [row for row in rows if row.get("providerID") not in probed_providers and row["id"] not in probed_ids]
+    complete_providers -= probed_providers
     return rows + probed, complete_providers
 
 
@@ -10501,17 +10530,33 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
         "breakdown": empty_breakdown(),
         "projects": empty_projects(),
     }
+    # Read before the files are listed: a scan that finishes on another thread
+    # after that must not vouch for a list made from the default homes only.
+    _discover_provider_homes()
+    homes_scanned, homes_complete = _HOME_CANDIDATES_SCANNED, _HOME_CANDIDATES_COMPLETE
     files = codex_session_files()
     cursor = load_codex_sessions_cursor()
     home_configuration = _codex_home_configuration()
-    configuration_changed = cursor.get("homeConfiguration") != home_configuration
+    saved_configuration = cursor.get("homeConfiguration")
+    # Until one folder scan finishes, only the default homes are known. That is
+    # not a change of homes: acting on it read every session again, twice, on
+    # each start of a busy machine.
+    homes_unknown = False
+    if isinstance(saved_configuration, dict) and saved_configuration.get("settings") == home_configuration["settings"]:
+        # A scan cut short in one part can add a home but cannot say one is gone.
+        found = {home[0] for home in home_configuration["homes"]}
+        missing = any(home[0] not in found for home in saved_configuration.get("homes") or [])
+        homes_unknown = not homes_scanned or (not homes_complete and missing)
+    if homes_unknown:
+        home_configuration = saved_configuration
+    configuration_changed = saved_configuration != home_configuration
     if not files and not configuration_changed and not force_rebuild:
         return result
 
     roots = [root for root in codex_session_roots() if root.is_dir()]
     result["source"] = snapshot_source_label(" + ".join(f"{root}/**/*.jsonl" for root in roots))
 
-    account_changed = _prepare_home_accounts("codex", cursor)
+    account_changed = False if homes_unknown else _prepare_home_accounts("codex", cursor)
     previous_accounts = cursor.get("homeAccounts", {})
     # Cache identities by path + (size, mtime_ns). Keep groups as well so an
     # unchanged tick does not rebuild the duplicate-selection index either.
@@ -10582,13 +10627,17 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
         for identity, candidates in groups.items():
             path, _ = max(candidates.values(), key=lambda item: item[1].st_size)
             selected[identity] = _usage_home_id("codex", path)
+    if homes_unknown:
+        # A session keeps its account until the scan can say where it lives.
+        known_homes = cursor.get("usagePaths", {})
+        selected = {identity: known_homes.get(identity, hid) for identity, hid in selected.items()}
     # Copy-on-write selection preserves the cursor's prior topology.
     _CODEX_FILE_SELECTED = selected
     _CODEX_FILE_PATHS = list(files)
     old_paths = cursor.get("usagePaths", {})
     topology_changed = (
         bool(cursor.get("files")) and "homeDaily" not in cursor
-    ) or any(selected.get(p) != hid for p, hid in old_paths.items())
+    ) or (not homes_unknown and any(selected.get(p) != hid for p, hid in old_paths.items()))
     last_rebuild = cursor.get("lastRebuildAt", {})
     # Rollups are shared across homes. Routine scans require EVERY home to be
     # due. A changed home configuration is a one-shot exception, then the new
@@ -10598,7 +10647,9 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     due = all(now - last_rebuild.get(hid, 0) >= CODEX_REBUILD_INTERVAL_SECONDS
               for hid in home_ids)
     requested = reconcile or topology_changed or bool(cursor.get("pendingReconcile"))
-    rebuild = force_rebuild or configuration_changed or (due and (requested or not cursor.get("files")))
+    # A rebuild sees only the known homes, so it waits for all of them.
+    rebuild = force_rebuild or configuration_changed or (
+        due and not homes_unknown and (requested or not cursor.get("files")))
     if rebuild:
         last_rebuild = {**last_rebuild, **{hid: now for hid in home_ids}}
         cursor["lastRebuildAt"] = last_rebuild
@@ -10625,7 +10676,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
             cursor["_dirty"] = True
         cursor["usagePaths"] = {**old_paths, **selected}
     else:
-        cursor["usagePaths"] = selected
+        cursor["usagePaths"] = {**old_paths, **selected} if homes_unknown else selected
     cursor["homeConfiguration"] = home_configuration
     home_daily = cursor.setdefault("homeDaily", {})
     file_cursors: Dict[str, Any] = cursor["files"]
@@ -11891,6 +11942,52 @@ def cursor_recently_saved(path: Path) -> bool:
         return False
 
 
+# Bump when a parser behind a saved memo changes what it counts.
+READ_MEMO_VERSION = 1
+READ_MEMO_SAVE_INTERVAL_SECONDS = 3600.0
+# Memo files this process has already loaded.
+_READ_MEMOS_LOADED: Set[str] = set()
+# Memo files with changes that wait for the next save.
+_READ_MEMOS_UNSAVED: Set[str] = set()
+
+
+def load_read_memo(path: Path, memo: Dict[str, Any], decode: Callable[[Any], Any]) -> None:
+    """Fill ``memo`` once per process with what an earlier process already read.
+
+    Without it every daemon start reads the whole local history again. Each
+    entry carries its file's signature, so a changed file is still read.
+    """
+    if str(path) in _READ_MEMOS_LOADED:
+        return
+    _READ_MEMOS_LOADED.add(str(path))
+    raw = read_json(path)
+    if not isinstance(raw, dict) or raw.get("version") != READ_MEMO_VERSION or not isinstance(raw.get("files"), dict):
+        return
+    for key, value in raw["files"].items():
+        try:
+            memo.setdefault(key, decode(value))
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+            continue
+
+
+def save_read_memo(path: Path, changed: bool, files: Callable[[], Dict[str, Any]]) -> None:
+    """Save at most hourly: a later process only re-reads what changed since."""
+    if changed:
+        _READ_MEMOS_UNSAVED.add(str(path))
+    if str(path) not in _READ_MEMOS_UNSAVED:
+        return
+    try:
+        if 0 <= time.time() - path.stat().st_mtime < READ_MEMO_SAVE_INTERVAL_SECONDS:
+            return
+    except OSError:
+        pass
+    try:
+        write_json_atomic(path, {"version": READ_MEMO_VERSION, "files": files()})
+        _READ_MEMOS_UNSAVED.discard(str(path))
+    except OSError as exc:
+        logging.debug("read memo save failed: %s", exc)
+
+
 def save_journal_cursor(cursor: Dict[str, Any]) -> bool:
     global _JOURNAL_CURSOR_CACHE
     tmp = unique_atomic_tmp_path(JOURNAL_CURSOR_FILE)
@@ -12656,6 +12753,13 @@ def _claude_journal_file_tokens(path: Path) -> Optional[int]:
     return committed + tail
 
 
+def _decode_claude_source_memo(value: Any) -> Tuple[int, int, int, int, int, int]:
+    # Without a file id (FAT, some network shares) a replaced file looks the same.
+    if len(value) != 6 or any(type(item) is not int or item < 0 for item in value) or not value[0]:
+        raise ValueError("bad memo entry")
+    return tuple(value)
+
+
 def claude_usage_by_source() -> Dict[str, Any]:
     """Sum Claude journal tokens split by surface (CLI vs Desktop app).
 
@@ -12669,6 +12773,8 @@ def claude_usage_by_source() -> Dict[str, Any]:
     (which can be hundreds of MB).
     """
     with _CLAUDE_USAGE_BY_SOURCE_LOCK:
+        load_read_memo(CLAUDE_SOURCE_MEMO_FILE, _CLAUDE_SOURCE_FILE_MEMO, _decode_claude_source_memo)
+        before = dict(_CLAUDE_SOURCE_FILE_MEMO)
         # Desktop-launched Claude Code journals live in the shared CLI dir;
         # reattribute them to "app" by session id. Totals are memoized per file
         # and classified at sum time, so a new desktop index entry moves an
@@ -12687,8 +12793,10 @@ def claude_usage_by_source() -> Dict[str, Any]:
                 # desktop app is really desktop usage.
                 file_surface = "app" if (surface == "cli" and path.stem in desktop_ids) else surface
                 per_source[file_surface] += tokens
-        for key in [key for key in _CLAUDE_SOURCE_FILE_MEMO if key not in seen]:
+        # Not seen can also mean that the folder scan has not reached its home yet.
+        for key in [key for key in _CLAUDE_SOURCE_FILE_MEMO if key not in seen and not os.path.exists(key)]:
             del _CLAUDE_SOURCE_FILE_MEMO[key]
+        save_read_memo(CLAUDE_SOURCE_MEMO_FILE, _CLAUDE_SOURCE_FILE_MEMO != before, lambda: _CLAUDE_SOURCE_FILE_MEMO)
     cli_tokens = per_source["cli"]
     app_tokens = per_source["app"]
     by_surface = {k: v for k, v in {"cli": cli_tokens, "app": app_tokens}.items() if v > 0}
@@ -14054,6 +14162,25 @@ def antigravity_read_gen_rows(database: Path) -> List[Any]:
     )
 
 
+def _decode_antigravity_memo(value: Any) -> Tuple[Any, Any]:
+    signature, generations = value
+    if len(signature) != 4 or any(type(item) is not int for item in signature):
+        raise ValueError("bad memo entry")
+    decoded = []
+    for model, when, metrics in generations:
+        if not isinstance(model, str) or any(type(count) is not int for count in metrics.values()):
+            raise ValueError("bad memo entry")
+        decoded.append((model, dt.datetime.fromisoformat(when) if when else None, metrics))
+    return tuple(signature), decoded
+
+
+def _encode_antigravity_memo() -> Dict[str, Any]:
+    with _ANTIGRAVITY_DB_MEMO_LOCK:
+        entries = list(_ANTIGRAVITY_DB_MEMO.items())
+    return {key: [signature, [[model, when.isoformat() if when else None, metrics] for model, when, metrics in generations]]
+            for key, (signature, generations) in entries}
+
+
 def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
     """Return real Antigravity usage from local read-only trajectory databases."""
     existing = [folder for folder in antigravity_conversations_dirs() if folder.exists()]
@@ -14079,6 +14206,9 @@ def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
                 chosen[database.name] = (database, mtime)
     result = empty_provider_usage(source=str(existing[0]))
     events = 0
+    memo_changed = False
+    with _ANTIGRAVITY_DB_MEMO_LOCK:
+        load_read_memo(ANTIGRAVITY_MEMO_FILE, _ANTIGRAVITY_DB_MEMO, _decode_antigravity_memo)
     seen: Set[str] = set()
     for name in sorted(chosen):
         database = chosen[name][0]
@@ -14110,12 +14240,15 @@ def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
             if signature is not None:
                 with _ANTIGRAVITY_DB_MEMO_LOCK:
                     _ANTIGRAVITY_DB_MEMO[key] = (signature, generations)
+                memo_changed = True
         for model, when, metrics in generations:
             if add_usage_metrics(result, model, dict(metrics), when):
                 events += 1
     with _ANTIGRAVITY_DB_MEMO_LOCK:
         for stale_key in [key for key in _ANTIGRAVITY_DB_MEMO if key not in seen]:
             del _ANTIGRAVITY_DB_MEMO[stale_key]
+            memo_changed = True
+    save_read_memo(ANTIGRAVITY_MEMO_FILE, memo_changed, _encode_antigravity_memo)
     if events == 0:
         return None
     result["status"] = "ok"
@@ -14354,6 +14487,16 @@ def classify_process(command: str, *, windows: Optional[bool] = None) -> Optiona
     executable_path_normalized = (path or "").lower().replace("\\", "/")
     executable = Path(executable_path_normalized).name
     if not executable or executable in IGNORED_EXECUTABLES:
+        return None
+    # The Codex desktop app runs its own servers and helpers. "Codex Framework"
+    # and "Codex Computer Use" are cut at the space above and looked like the CLI.
+    if "/.codex/computer-use/" in executable_path_normalized:
+        return None
+    if "/codex.app/contents/" in executable_path_normalized and not (
+        # The bundled CLI, started by a person with its full path, is a session.
+        "/contents/resources/" in executable_path_normalized
+        and not re.search(r"\s(?:app|exec|mcp)-server(?:\s|$)", normalized)
+    ):
         return None
 
     # Package-based wrappers must match the executed script, never its arguments.
@@ -14695,6 +14838,8 @@ $rows | ConvertTo-Json -Compress
             memory_bytes = int(item.get("WorkingSetSize") or 0)
         except (TypeError, ValueError):
             continue
+        if parent_id == os.getpid():
+            continue  # The daemon's own quota checks run each CLI for a few seconds.
         rows.append(
             {
                 "pid": pid,
@@ -14709,6 +14854,34 @@ $rows | ConvertTo-Json -Compress
         )
 
     return windows_activity_from_rows(rows, scan_source="powershell-get-process")
+
+
+# A calm Mac lists 2,000 processes in 0.2 s. The same call passed the earlier 2 s
+# limit on a busy one, and every reply then said 0 agents while 50 were running.
+ACTIVITY_SCAN_TIMEOUT_SECONDS = 10.0
+ACTIVITY_LAST_GOOD_SECONDS = 600.0
+_ACTIVITY_LAST_GOOD: Optional[Tuple[float, Dict[str, Any]]] = None
+_ACTIVITY_LAST_GOOD_LOCK = threading.Lock()
+
+
+def current_activity_snapshot() -> Dict[str, Any]:
+    """The running agents, or the last complete list when this scan failed.
+
+    A failed scan is not evidence that the agents stopped. The kept list has its
+    original `updatedAt` and `stale: true`; after ten minutes the error shows."""
+    global _ACTIVITY_LAST_GOOD
+    started = _activity_monotonic()
+    activity = terminal_activity_snapshot()
+    # Two threads scan. A slow one must neither replace a newer list nor miss it.
+    with _ACTIVITY_LAST_GOOD_LOCK:
+        kept = _ACTIVITY_LAST_GOOD
+        if activity.get("status") == "ok":
+            if kept is None or started >= kept[0]:
+                _ACTIVITY_LAST_GOOD = (started, copy.deepcopy(activity))
+            return activity
+        if activity.get("status") == "error" and kept and _activity_monotonic() - kept[0] <= ACTIVITY_LAST_GOOD_SECONDS:
+            return {**copy.deepcopy(kept[1]), "stale": True}
+    return activity
 
 
 def terminal_activity_snapshot() -> Dict[str, Any]:
@@ -14736,7 +14909,7 @@ def terminal_activity_snapshot() -> Dict[str, Any]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=2.0,
+            timeout=ACTIVITY_SCAN_TIMEOUT_SECONDS,
         )
     except Exception as exc:
         result["status"] = "error"
@@ -14744,6 +14917,7 @@ def terminal_activity_snapshot() -> Dict[str, Any]:
         result["runtimeModes"] = safe_runtime_modes_snapshot()
         return result
 
+    own_pid = os.getpid()
     rows: List[Dict[str, Any]] = []
     for raw_line in completed.stdout.splitlines():
         parts = raw_line.split(None, 5)
@@ -14758,7 +14932,8 @@ def terminal_activity_snapshot() -> Dict[str, Any]:
             continue
         state = parts[4]
         command = parts[5]
-        provider = classify_process(command)
+        # The daemon's own quota checks run each CLI for a few seconds.
+        provider = classify_process(command) if parent_id != own_pid else None
         if provider is None:
             continue
         memory_bytes = max(rss_kilobytes, 0) * 1024
@@ -15802,7 +15977,7 @@ def _build_snapshot_impl() -> Dict[str, Any]:
             return snap
 
     try:
-        activity = terminal_activity_snapshot()
+        activity = current_activity_snapshot()
     except Exception as exc:
         logging.debug("terminal_activity_snapshot failed: %s", exc)
         activity = {"status": "error", "error": snapshot_safe_text(exc)}
@@ -15964,7 +16139,7 @@ def _refresh_http_activity() -> None:
     started = _activity_monotonic()
     try:
         try:
-            activity = terminal_activity_snapshot()
+            activity = current_activity_snapshot()
             try:
                 activity["attentionSessions"] = local_session_summary()
             except Exception:
@@ -16198,8 +16373,67 @@ def _cli_probe_token_module(provider: str) -> Any:
     return importlib.import_module(f"agentcat_{provider}_managed")
 
 
+def _previous_cli_probe_rows() -> List[Dict[str, Any]]:
+    raw = read_json(CLI_PROBE_CACHE)
+    rows = raw.get("results") if isinstance(raw, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _unanswered_probe_rows(
+    previous: List[Dict[str, Any]], reason: str, belongs: Callable[[Dict[str, Any]], bool]
+) -> List[Dict[str, Any]]:
+    """Rows for accounts this run could not ask about: unknown, not gone."""
+    recent = time.time() - cli_probe.LAST_GOOD_MAX_AGE_SECONDS
+    return [
+        {**row, "status": "error", "reason": reason, "windows": []} if row.get("status") == "ok" else row
+        for row in previous if belongs(row) and (finite_float_value(row.get("fetchedAt")) or 0) >= recent
+    ]
+
+
+def _keep_last_good_probe_rows(
+    results: List[Dict[str, Any]], previous: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Give a failed check its home's last good numbers, still marked with their age.
+
+    An account that another home already answered for this time needs nothing."""
+    def accounts(row: Dict[str, Any]) -> Set[Tuple[Any, Any]]:
+        return {(row.get("provider"), row[k]) for k in ("accountID", "email") if row.get(k)}
+
+    answered = set().union(*(accounts(row) for row in results if row.get("status") == "ok"))
+    settled = []
+    for row in results:
+        kept = next((k for k in (cli_probe.keep_last_good(row, old) for old in previous) if k is not row), row)
+        settled.append(row if accounts(kept) & answered else kept)
+    return settled
+
+
+def _orca_account_list(executable: str, timeout: float) -> Any:
+    completed = subprocess.run(
+        [executable, "account", "list", "--json"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=timeout, check=True,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if len(completed.stdout) > 2 * 1024 * 1024:
+        raise ValueError("orca_account_list_too_large")
+    return json.loads(completed.stdout)
+
+
+def _orca_claude_probe_rows(default_home: Path, previous: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Accounts signed in only inside Orca. Never starts Orca or touches a login."""
+    executable = orca_account_cli() if orca_accounts_enabled() else None
+    if not executable:
+        return []
+    try:
+        return cli_probe.orca_claude_rows(_orca_account_list(executable, ORCA_PROBE_TIMEOUT_SECONDS), default_home)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Raw exceptions can contain CLI stdout, paths, emails, or auth errors.
+        return _unanswered_probe_rows(previous, "cli_failed", lambda row: row.get("via") == "orca")
+
+
 def run_cli_probes() -> Dict[str, Any]:
     results: List[Dict[str, Any]] = []
+    previous = _previous_cli_probe_rows()
     cwd = AGENTCAT_HOME / "cli-probe-cwd"
     try:
         cwd.mkdir(parents=True, exist_ok=True)
@@ -16208,7 +16442,17 @@ def run_cli_probes() -> Dict[str, Any]:
     codex_rows: List[Dict[str, Any]] = []
     def probe_homes(provider, probe):
         seen_accounts = set()
-        for candidate in provider_home_candidates(provider):
+        # Read the flag first: it must not describe a later scan than the list.
+        _discover_provider_homes()
+        complete = _HOME_CANDIDATES_COMPLETE
+        candidates = provider_home_candidates(provider)
+        if not complete:
+            # A folder scan that ran out of time is not evidence that a home is gone.
+            known = {cli_probe.home_key(c["path"]) for c in candidates}
+            known |= {cli_probe.home_key(p) for p in _home_path_list(_home_settings(provider), "excluded")}
+            yield from _unanswered_probe_rows(previous, "home_scan_incomplete", lambda row: (
+                row.get("provider") == provider and row.get("via") != "orca" and row.get("homeKey") not in known))
+        for candidate in candidates:
             if candidate["state"] != "tracked":
                 continue
             key = candidate["identity"].get("accountKey")
@@ -16221,6 +16465,10 @@ def run_cli_probes() -> Dict[str, Any]:
                 verified = home_signatures.account_key(provider, row.get("accountID") or row.get("email"))
                 if verified:
                     seen_accounts.add(verified)
+            elif not (row.get("email") or row.get("accountID") or candidate.get("_explicit") or candidate["launchers"]):
+                # A folder found by the scan that no account ever signed in to is
+                # not an account whose login ended.
+                continue
             yield row
     codex_rows.extend(probe_homes("codex", lambda home: cli_probe.probe_codex_home(home, CodexAppServer)))
     # Orca keeps its own copy of a local login; one account is one row.
@@ -16228,14 +16476,21 @@ def run_cli_probes() -> Dict[str, Any]:
     for row in codex_rows:
         key = row.get("accountID") or row.get("email") or row["homeKey"]
         current = seen.get(key)
-        if current is None or (current["status"] != "ok" and row["status"] == "ok"):
+        # An answer beats no answer: a home the scan did not reach says nothing.
+        if (current is None or (current["status"] != "ok" and row["status"] == "ok")
+                or (current.get("reason") == "home_scan_incomplete" and row.get("reason") != "home_scan_incomplete")):
             seen[key] = row
-    results.extend(r for r in seen.values() if r.get("email") or r["status"] == "ok")
+    results.extend(r for r in _keep_last_good_probe_rows(list(seen.values()), previous)
+                   if r["status"] == "ok" or (r.get("email") and r.get("reason") != "home_scan_incomplete"))
     claude = _resolve_cli_binary(("claude",))
     # The CLI's default credential service/config location is canonical even
     # when the daemon inherited an alternate CLAUDE_CONFIG_DIR from a launcher.
     default_claude = HOME / PROVIDER_HOME_SPECS["claude"]["defaultName"]
-    results.extend(probe_homes("claude", lambda home: cli_probe.probe_claude_home(home, default_claude, claude, cwd=cwd)))
+    claude_rows = list(probe_homes("claude", lambda home: cli_probe.probe_claude_home(home, default_claude, claude, cwd=cwd)))
+    claude_rows = _keep_last_good_probe_rows(claude_rows + _orca_claude_probe_rows(default_claude, previous), previous)
+    # Without numbers these two say nothing the user can act on.
+    results.extend(r for r in claude_rows if r.get("status") == "ok"
+                   or (r.get("via") != "orca" and r.get("reason") != "home_scan_incomplete"))
     for provider, relative, token_key in (("grok", ".grok", "token"), ("kimi", ".kimi-code", "access")):
         home = HOME / relative
         if home.is_dir():
@@ -16262,14 +16517,14 @@ def run_cli_probes() -> Dict[str, Any]:
             # Copilot rides the GitHub login the gh CLI already holds.
             results.extend(cli_probe.probe_copilot())
         except Exception:
-            pass
+            results.extend(_unanswered_probe_rows(previous, "cli_failed", lambda row: row.get("provider") == "copilot"))
     try:
         antigravity = probe_antigravity()
         if antigravity:
             results.append(antigravity)
     except Exception:
         pass
-    return {"generatedAt": int(time.time()), "results": results}
+    return {"generatedAt": int(time.time()), "results": _keep_last_good_probe_rows(results, previous)}
 
 
 def refresh_cli_probes_once() -> bool:
@@ -16329,7 +16584,10 @@ def cli_probe_provider_instances(now: Optional[float] = None) -> List[Dict[str, 
         limits["updatedAt"] = iso_from_timestamp(fetched) if fetched else None
         # A credit balance (Amp, Augment) is live data even without a meter.
         has_balance = isinstance(row.get("balances"), dict) and bool(row["balances"])
-        limits["stale"] = bool(not (quotas or has_balance) or now - fetched > CLI_PROBE_FRESH_SECONDS)
+        # Numbers kept through a failed check are old however recent they are:
+        # that check may have failed because the login ended.
+        limits["stale"] = bool(not (quotas or has_balance) or row.get("lastFailure")
+                               or now - fetched > CLI_PROBE_FRESH_SECONDS)
         if row.get("reason"):
             limits["reason"] = row["reason"]
         elif limits["stale"]:
@@ -19687,7 +19945,9 @@ def command_reflect(args: argparse.Namespace) -> int:
 def reflect_daemon_idle() -> bool:
     """Idle = no agent process is moving (the same signal the mascot uses)."""
     try:
-        return terminal_activity_snapshot().get("motionStage") == "sleeping"
+        activity = terminal_activity_snapshot()
+        # A scan that failed on a busy machine also says "sleeping".
+        return activity.get("status") != "error" and activity.get("motionStage") == "sleeping"
     except Exception as exc:  # noqa: BLE001
         logging.debug("reflect: idle probe failed: %s", exc)
         return False
@@ -19934,6 +20194,12 @@ class AgentCatHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
+
+    def end_headers(self) -> None:
+        # Released apps poll through the shared URL cache, which wrote each
+        # 300 KB reply to disk: several GB a day for data that is never reused.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
 
     def host_header_ok(self) -> bool:
         if host_header_allowed(self.headers.get("Host")):
@@ -20803,6 +21069,11 @@ def _run_daemon_impl(args: argparse.Namespace) -> int:
     # The previous snapshot is loaded once into memory after binding; we bind first
     # and move the initial build into the background: returning users see their last
     # snapshot instantly while it refreshes underneath them.
+    # A reply needs the interpreter lock several times, and each time it waited up to
+    # 5 ms (the default) for the threads that parse history. With 1 ms, a snapshot
+    # reply took 21-25 ms instead of 87-120 ms beside two busy threads, at the same
+    # parsing speed. The app takes a slow reply for a dead connector.
+    sys.setswitchinterval(0.001)
     try:
         server = ThreadingHTTPServer((args.host, args.port), AgentCatHandler)
         _DAEMON_BIND_PORT = getattr(server, "server_address", (args.host, args.port))[1]
