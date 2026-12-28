@@ -421,7 +421,7 @@ class OrcaAccountsTests(unittest.TestCase):
             self.assertEqual(agentcat.orca_claude_provider_instances()[0]["limits"]["shortUsedPercent"], 20)
             kwargs = run.call_args.kwargs
             self.assertEqual(run.call_args.args[0], ["/fixture/orca", "account", "list", "--json"])
-            self.assertEqual(kwargs["timeout"], 2)
+            self.assertGreaterEqual(kwargs["timeout"], 5)  # Orca needs 2.1-2.3 s; 2 s never got an answer.
             self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
             self.assertNotIn("shell", kwargs)
         with patch.object(agentcat, "orca_account_cli", return_value="/fixture/orca"), \

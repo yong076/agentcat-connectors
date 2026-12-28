@@ -77,12 +77,19 @@ REGISTRY = (
     HomeSignature(
         "claude", "provider", "claude", ("CLAUDE_CONFIG_DIR",), (".claude",),
         ("projects",), ("settings.json", ".claude.json"),
-        (Fingerprint("identity.claude_oauth", "json_key", ".claude.json", "oauthAccount"),
+        # Large configs exceed the bounded JSON read; the branded metadata file
+        # plus the required projects layout still establishes Claude ownership.
+        (Fingerprint("config.claude", "exists", ".claude.json"),
+         Fingerprint("identity.claude_oauth", "json_key", ".claude.json", "oauthAccount"),
          Fingerprint("identity.claude_user", "json_key", ".claude.json", "userID"),
          Fingerprint("model.claude", "jsonl_prefix", key="message.model", value="claude-")),
         (CODEBUDDY, CODEBUDDY_NAME, CODEBUDDY_CONFIG), CLAUDE_GLOBS,
         IdentityExtractor(".claude.json", ("oauthAccount.accountUuid", "oauthAccount.accountId"),
                           ("oauthAccount.emailAddress",), ("oauthAccount.organizationRateLimitTier",), "../.claude.json"),
+        ("Library/Application Support/orca/claude-runtime-home/home",
+         "Library/Application Support/orca/claude-accounts/*/home",
+         "Library/Application Support/orca/claude-accounts/*",
+         "Library/Application Support/orca/claude-profiles/*/home"),
     ),
     HomeSignature(
         "codex", "provider", "codex", ("CODEX_HOME",), (".codex",),
@@ -681,6 +688,9 @@ def collect_candidates(home: Path, launcher_dirs, runtime_homes, env: Mapping[st
                         else:
                             commands[-1].append(token)
                     for command in commands:
+                        # `exec env VAR=… cli` is the form `agentcat profile add` writes.
+                        if command[:2] == ["exec", "env"]:
+                            command = command[1:]
                         if command and command[0] in ("export", "env"):
                             command = command[1:]
                         for token in command:
@@ -691,6 +701,43 @@ def collect_candidates(home: Path, launcher_dirs, runtime_homes, env: Mapping[st
                                 break
             except (OSError, UnicodeError):
                 continue
+    alias_re = re.compile(r"^\s*alias\s+([A-Za-z0-9_.-]+)=(.+)$")
+    for rc_name in (".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile"):
+        if fs.now() >= deadline:
+            break
+        rc_path = home / rc_name
+        try:
+            if fs.is_symlink(rc_path) or not fs.is_file(rc_path) or fs.stat(rc_path).st_size > 262144:
+                continue
+            rc_text = fs.read(rc_path, 262144).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if not any(var in rc_text for var in variables):
+            continue
+        for line in rc_text.splitlines():
+            m = alias_re.match(line)
+            if not m:
+                continue
+            alias_name, rhs = m.group(1), m.group(2).strip()
+            try:
+                rhs_parts = shlex.split(rhs, comments=True, posix=True)
+                if not rhs_parts:
+                    continue
+                inner = shlex.shlex(rhs_parts[0], posix=True, punctuation_chars=";&|")
+                inner.whitespace_split = True
+                inner_tokens = list(inner)
+            except ValueError:
+                continue
+            if inner_tokens[:2] == ["exec", "env"]:
+                inner_tokens = inner_tokens[1:]
+            if inner_tokens and inner_tokens[0] in ("export", "env"):
+                inner_tokens = inner_tokens[1:]
+            for token in inner_tokens:
+                name, separator, value = token.partition("=")
+                if separator and name in variables:
+                    add(_expand(value, home), "launcher", alias_name)
+                elif not separator and not token.startswith("-"):
+                    break
     for index, path in enumerate(fs.children(home)):
         if index >= 4096 or fs.now() >= deadline:
             status["partial"] = True

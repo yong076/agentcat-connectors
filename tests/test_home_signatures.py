@@ -78,6 +78,35 @@ class HomeSignatureTests(unittest.TestCase):
         (home / ".claude.json").write_text('{"oauthAccount":{"accountUuid":"local"}}')
         self.assertEqual(signatures.classify_home(home)["identity"]["accountKey"], signatures.account_key("claude", "local"))
 
+    def test_large_claude_config_classifies_without_reading_past_limit(self):
+        for name in (".claude", ".claude2", ".claude-work"):
+            with self.subTest(name=name):
+                home = self.root / name
+                (home / "projects").mkdir(parents=True)
+                (home / "settings.json").write_text("{}")
+                config = self.root / ".claude.json" if name == ".claude" else home / ".claude.json"
+                config.write_text(json.dumps({"projects": {"padding": "x" * 70000},
+                                              "oauthAccount": {"accountUuid": "beyond-budget"}}))
+                fs = RecordingFS()
+                self.assertTrue(signatures.structure_matches(home, fs=fs))
+                result = signatures.classify_home(home, fs=fs)
+                self.assertEqual((result["provider"], result["kind"]), ("claude", "provider"))
+                self.assertIn("config.claude", result["evidence"])
+                self.assertNotIn("classification.ambiguous", result["evidence"])
+                self.assertEqual(result["identity"], {})  # identity waits for the existing probe reader
+                self.assertTrue(fs.reads)
+                self.assertTrue(all(limit <= signatures.ScanLimits().bytes_per_file for _, limit in fs.reads))
+                (home / ".codebuddy.json").write_text("{}")
+                self.assertEqual(signatures.classify_home(home)["kind"], "foreign")
+
+    def test_claude_named_siblings_still_require_positive_fingerprints(self):
+        home = self.root / ".claude-lookalike"
+        (home / "projects").mkdir(parents=True)
+        (home / "settings.json").write_text("{}")
+        result = signatures.classify_home(home)
+        self.assertIsNone(result["provider"])
+        self.assertEqual(result["kind"], "ambiguous")
+
     def test_all_config_fingerprints_precede_jsonl_reads(self):
         home = self.home("cheap-first")
         (home / "auth.json").write_text('{"tokens":{"id_token":"fixture","account_id":"native"}}')
@@ -244,6 +273,24 @@ class HomeSignatureTests(unittest.TestCase):
         directory.mkdir()
         (directory / "fake").write_text('#!/bin/sh\necho "CODEX_HOME=/tmp/fake"')
         self.assertEqual(signatures.collect_candidates(self.root, (directory,), (), {}), [])
+
+    def test_exec_env_launcher_is_read_and_exec_arguments_are_not(self):
+        directory = self.root / "bin"
+        directory.mkdir()
+        (directory / "codex-work").write_text('#!/bin/sh\nexec env CODEX_HOME="$HOME/work" /usr/bin/codex "$@"\n')
+        (directory / "argument").write_text('#!/bin/sh\nexec codex CODEX_HOME=/tmp/not-an-assignment\n')
+        (directory / "bare-exec").write_text('#!/bin/sh\nexec CODEX_HOME=/tmp/not-a-command codex\n')
+        rows = signatures.collect_candidates(self.root, (directory,), (), {})
+        self.assertEqual({str(row["path"]): row["launchers"] for row in rows},
+                         {str(self.root / "work"): ["codex-work"]})
+
+    def test_exec_env_alias_is_read_as_a_launcher(self):
+        (self.root / ".zshrc").write_text(
+            "alias work='exec env CODEX_HOME=\"$HOME/work\" codex'\n"
+            "alias argument='exec codex CODEX_HOME=/tmp/not-an-assignment'\n")
+        rows = signatures.collect_candidates(self.root, (), (), {})
+        self.assertEqual({str(row["path"]): row["launchers"] for row in rows},
+                         {str(self.root / "work"): ["work"]})
 
     def test_launcher_semicolon_and_unknown_home_variable(self):
         directory = self.root / "bin"

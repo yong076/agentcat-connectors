@@ -12,6 +12,12 @@
       "fields": ["daemon.platform", "daemon.status", "daemon.persistent", "daemon.registration"],
       "fallback": "show connector health as unknown without invalidating provider usage"
     },
+    "connector.health.v1": {
+      "owner": "shared",
+      "fields": ["health.localhost", "health.sources"],
+      "fallback": "show local source health as unknown without affecting public provider status or usage",
+      "notes": "Token-only evidence from the last local build. No extra credentials, network requests or official provider-status assertions. Unknown failure reasons remain health_unknown."
+    },
     "activity.windowsProcessScan": {
       "owner": "windows",
       "fields": ["activity.scanSource"],
@@ -46,6 +52,11 @@
         "providers.copilot.tokens.estimatedShare"
       ],
       "fallback": "render provider token totals without provenance details"
+    },
+    "agents.catalog.v1": {
+      "owner": "shared",
+      "fields": ["availableAgents"],
+      "fallback": "ignore optional availableAgents catalog; render tracked providers only"
     },
     "homes.discovery": {
       "owner": "shared",
@@ -133,6 +144,7 @@
     }
   },
   "compatibilityAliases": {
-    "connector.daemon": "connector.daemon.status.v1"
+    "connector.daemon": "connector.daemon.status.v1",
+    "config.providers": "connector.config"
   }
 }

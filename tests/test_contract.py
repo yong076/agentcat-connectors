@@ -39,6 +39,16 @@ class ConnectorContractTests(unittest.TestCase):
             self.assertIn(old, capabilities)
             self.assertIn(replacement, capabilities)
 
+    def test_provider_controls_capability_is_advertised_under_both_names(self) -> None:
+        # Released macOS builds enable their provider switches on
+        # "config.providers"; the connector has always said "connector.config".
+        capabilities = agentcat.CONNECTOR_CAPABILITIES
+        self.assertIn("connector.config", capabilities)
+        self.assertIn("config.providers", capabilities)
+        self.assertIn("config.providers", agentcat.connector_version_payload()["capabilities"])
+        contract = agentcat.connector_contract_payload()
+        self.assertEqual(contract["compatibilityAliases"]["config.providers"], "connector.config")
+
     def test_version_payload_contract_is_available_to_apps(self) -> None:
         self.assertIn("connector.contract.v1", agentcat.CONNECTOR_CAPABILITIES)
         self.assertIn("connector.daemon", agentcat.CONNECTOR_CAPABILITIES)

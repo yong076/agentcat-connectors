@@ -27,10 +27,10 @@ SPEC.loader.exec_module(agentcat)
 
 PUBLIC_CAPABILITIES = (
     "snapshot.metadata", "connector.contract.v1", "connector.autoUpdate", "connector.channel",
-    "connector.daemon", "connector.daemon.status.v1", "activity.terminal", "activity.memory",
-    "activity.runtimeModes", "connector.config", "desktopApps.localMetadata", "events.sqlite",
+    "connector.daemon", "connector.daemon.status.v1", "connector.health.v1", "activity.terminal", "activity.memory",
+    "activity.runtimeModes", "connector.config", "config.providers", "desktopApps.localMetadata", "events.sqlite",
     "usage.dailyTokens", "usage.hourlyTokens", "usage.breakdown", "usage.projects",
-    "usage.coverage", "projects.daily", "homes.discovery", "providerInstances.v1", "pricing.feed",
+    "usage.coverage", "projects.daily", "homes.discovery", "providerInstances.v1", "agents.catalog.v1", "pricing.feed",
     "usage.opencode.sqlite", "usage.antigravity.sqlite", "usage.copilot.localLogs",
     "limits.liveCache", "limits.errorBackoff", "limits.quotaFallbackOn429", "limits.codex.oauthUsage",
     "limits.claude.oauthUsage", "limits.claude.statusline", "limits.claude.statuslineQuotas",
@@ -906,7 +906,7 @@ class WP10AntigravityAttributionTests(SandboxedCase):
         source = antigravity["sources"]["antigravityCli"]
         self.assertEqual(source["status"], "inferred_from_history")
         self.assertEqual(source["collectionMethod"], "history_day_inference")
-        self.assertEqual(source["source"], "/fixture/gemini.log")
+        self.assertEqual(source["source"], "gemini.log")
         self.assertEqual(gemini["tokens"]["totalTokens"] + antigravity["tokens"]["totalTokens"], 300)
 
     def test_dedicated_telemetry_wins_without_filtering_common_usage(self):

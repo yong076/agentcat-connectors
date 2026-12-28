@@ -18,6 +18,33 @@ SPEC.loader.exec_module(install)
 
 
 class AgentCatInstallTests(unittest.TestCase):
+    def test_windows_claude_hook_is_idempotent_and_repairs_exact_duplicates(self):
+        command = '"C:\\Users\\Test User\\.agentcat\\bin\\agentcat.cmd" claude-hook --event Stop'
+        own = {"type": "command", "command": command, "timeout": 5}
+        other = {"type": "command", "command": "other-agentcat-helper Stop"}
+        settings = {"hooks": {"Stop": [
+            {"matcher": "", "hooks": [dict(own)]},
+            {"matcher": "*", "extra": True, "hooks": [dict(own), other]},
+            {"matcher": "", "hooks": [dict(own)]},
+        ]}}
+        with mock.patch.object(install, "agentcat_shell_command", return_value=command):
+            for _ in range(3):
+                install.ensure_claude_hook(settings, "Stop")
+        groups = settings["hooks"]["Stop"]
+        self.assertEqual(groups, [
+            {"matcher": "", "hooks": [own]},
+            {"matcher": "*", "extra": True, "hooks": [other]},
+        ])
+
+    def test_new_windows_claude_hook_stays_single_across_three_installs(self):
+        settings = {}
+        with mock.patch.object(install, "IS_WINDOWS", True), mock.patch.object(
+            install, "BIN_PATH", Path(r"C:\Users\Test User\.agentcat\bin\agentcat.cmd")
+        ):
+            for _ in range(3):
+                install.ensure_claude_hook(settings, "SessionStart")
+        self.assertEqual(len(settings["hooks"]["SessionStart"]), 1)
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -133,6 +160,7 @@ class AgentCatInstallTests(unittest.TestCase):
 
         with (
             mock.patch.object(install, "IS_WINDOWS", False),
+            mock.patch.object(install, "IS_LINUX", False),
             mock.patch.object(install.os, "getuid", return_value=501, create=True),
             mock.patch.object(install, "run", side_effect=fake_run),
         ):
@@ -157,6 +185,7 @@ class AgentCatInstallTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "installer-codex")}),
             mock.patch.object(install, "IS_WINDOWS", False),
+            mock.patch.object(install, "IS_LINUX", False),
             mock.patch.object(install.os, "getuid", return_value=501, create=True),
             mock.patch.object(install, "PLIST_PATH", plist),
             mock.patch.object(install, "unload_launch_agent"),
@@ -175,6 +204,7 @@ class AgentCatInstallTests(unittest.TestCase):
 
         with (
             mock.patch.object(install, "IS_WINDOWS", False),
+            mock.patch.object(install, "IS_LINUX", False),
             mock.patch.object(install.os, "getuid", return_value=501, create=True),
             mock.patch.object(install, "PLIST_PATH", plist),
             mock.patch.object(install, "unload_launch_agent"),
@@ -210,6 +240,7 @@ class AgentCatInstallTests(unittest.TestCase):
                     mock.patch.object(install.os, "name", "posix"),
                     mock.patch.object(install.os, "getuid", return_value=501, create=True),
                     mock.patch.object(install, "IS_WINDOWS", False),
+                    mock.patch.object(install, "IS_LINUX", False),
                     mock.patch.object(install, "PLIST_PATH", plist),
                     mock.patch.object(install, "mkdirs"),
                     mock.patch.object(install, "install_binary"),
@@ -236,6 +267,53 @@ class AgentCatInstallTests(unittest.TestCase):
             self.assertEqual(install.main(["install"]), 0)
             mocked_os.setsid.assert_not_called()
             run_install.assert_called_once()
+
+    def test_load_launch_agent_on_linux_replaces_daemon_without_launchctl(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(args, check=False):
+            calls.append(args)
+            return mock.Mock(returncode=1 if args[0] in ("pgrep", "systemctl") else 0, stderr="")
+
+        bin_path = self.root / "bin" / "agentcat"
+        with (
+            mock.patch.object(install, "IS_WINDOWS", False),
+            mock.patch.object(install, "IS_LINUX", True),
+            mock.patch.object(install, "BIN_PATH", bin_path),
+            mock.patch.object(install, "run", side_effect=fake_run),
+            mock.patch.object(install.subprocess, "Popen") as popen,
+        ):
+            install.load_launch_agent()
+
+        pattern = f"{bin_path} daemon"
+        daemon_calls = [command for command in calls if command[0] != "systemctl"]
+        self.assertEqual(daemon_calls[:2], [["pkill", "-f", pattern], ["pgrep", "-f", pattern]])
+        self.assertNotIn(["systemctl", "--user", "start", "agentcatd.service"], calls)
+        self.assertFalse(any(command[0] == "launchctl" for command in calls))
+        self.assertEqual(popen.call_args.args[0], [str(bin_path), "daemon"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertTrue((install.AGENTCAT_HOME / "agentcatd.out.log").is_file())
+
+    def test_load_launch_agent_on_linux_restarts_existing_systemd_user_unit(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(args, check=False):
+            calls.append(args)
+            return mock.Mock(returncode=1 if args[0] == "pgrep" else 0, stderr="")
+
+        with (
+            mock.patch.object(install, "IS_WINDOWS", False),
+            mock.patch.object(install, "IS_LINUX", True),
+            mock.patch.object(install, "run", side_effect=fake_run),
+            mock.patch.object(install.subprocess, "Popen") as popen,
+        ):
+            install.load_launch_agent()
+
+        stop = ["systemctl", "--user", "stop", "agentcatd.service"]
+        start = ["systemctl", "--user", "start", "agentcatd.service"]
+        self.assertLess(calls.index(stop), calls.index(start))
+        self.assertLess(calls.index(["pkill", "-f", install.linux_daemon_pattern()]), calls.index(start))
+        popen.assert_not_called()
 
     def test_install_uses_bounded_version_check_instead_of_snapshot(self) -> None:
         calls: list[list[str]] = []
