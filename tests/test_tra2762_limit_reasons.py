@@ -69,6 +69,35 @@ class CodexLimitReasonTests(LimitReasonTestCase):
         self.assertEqual(limits["status"], "not_configured")
         self.assertIsNone(limits.get("reason"))
 
+    def codex_home(self):
+        home = self.home / ".codex"
+        home.mkdir(exist_ok=True)
+        return home
+
+    def test_keyring_store_without_auth_file_is_not_a_sign_out(self):
+        home = self.codex_home()
+        (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n', encoding="utf-8")
+        self.assertEqual(agentcat.codex_local_login(home), (None, None))
+
+    def test_default_snapshot_says_a_logged_out_codex_needs_a_login(self):
+        with patch.object(agentcat, "active_codex_home", return_value=self.codex_home()):
+            limits = agentcat.runtime_limits()["codex"]
+        self.assertEqual(limits["status"], "not_configured")
+        self.assertEqual(limits["reason"], "token_missing")
+
+    def test_default_snapshot_stays_reasonless_without_codex(self):
+        with patch.object(agentcat, "active_codex_home", return_value=self.home / "absent"):
+            limits = agentcat.runtime_limits()["codex"]
+        self.assertIsNone(limits.get("reason"))
+
+    def test_expired_login_is_not_hidden_by_a_cached_no_quota_answer(self):
+        key = "codex:test-stale"
+        agentcat.write_live_limits_cache(key, agentcat.codex_limits_from_usage_response({}))
+        error = agentcat.urllib.error.HTTPError("u", 401, "Unauthorized", None, None)
+        with patch.object(agentcat, "codex_usage_request", side_effect=error):
+            limits = agentcat.codex_live_limits_for_auth({"tokens": {"access_token": "t"}}, key, force=True)
+        self.assertEqual(limits["reason"], "cli_login_expired")
+
     def test_auth_without_an_access_token_needs_a_login(self):
         limits = agentcat.codex_live_limits_for_auth({"tokens": {}}, "codex:test-no-token", force=True)
         self.assertEqual(limits["reason"], "token_missing")
@@ -107,6 +136,16 @@ class GeminiLimitReasonTests(LimitReasonTestCase):
         limits = agentcat.gemini_live_limits(force=True)
         self.assertEqual(limits["status"], "not_configured")
         self.assertIsNone(limits.get("reason"))
+
+    def test_default_snapshot_says_a_logged_out_gemini_needs_a_login(self):
+        self.write_settings("oauth-personal")
+        self.assertEqual(agentcat.runtime_limits()["gemini"]["reason"], "token_missing")
+
+    def test_antigravity_settings_alone_say_nothing_about_gemini(self):
+        path = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}}), encoding="utf-8")
+        self.assertIsNone(agentcat.runtime_limits()["gemini"].get("reason"))
 
     def test_gemini_never_set_up_stays_reasonless(self):
         with patch.object(agentcat, "read_gemini_auth_type", return_value=None):
