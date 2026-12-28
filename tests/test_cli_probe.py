@@ -337,6 +337,7 @@ class LastGoodTests(unittest.TestCase):
             ("login ended", self._failed(reason="cli_login_expired"), self._good()),
             ("another account", self._failed(accountID="u-2"), self._good()),
             ("another home", self._failed(homeKey="b" * 16), self._good()),
+            ("signed out", self._failed(reason="usage_unparsed", email=None, accountID=None), self._good()),
             ("a day old", self._failed(), self._good(fetchedAt=self.NOW - 86401)),
             ("from the future", self._failed(), self._good(fetchedAt=self.NOW + 60)),
             ("all windows reset", self._failed(), self._good(windows=[{"id": "claude:5h", "resetsAt": self.NOW - 1}])),
@@ -373,7 +374,7 @@ class OrcaSignInTests(unittest.TestCase):
                 "weekly": {"usedPercent": 57, "windowMinutes": 10080, "resetsAt": (self.NOW + 86400) * 1000},
                 "fableWeekly": {"usedPercent": 26, "windowMinutes": 10080, "resetsAt": (self.NOW + 86400) * 1000},
                 "updatedAt": (self.NOW - 20) * 1000, "status": "ok",
-                "usageMetadata": {"authProvenance": provenance}, **quota}, "inactiveClaudeAccounts": []}}}
+                "status": "ok", "usageMetadata": {"authProvenance": provenance}, **quota}, "inactiveClaudeAccounts": []}}}
 
     def test_sign_in_that_lives_only_in_orca_becomes_an_account_row(self):
         (row,) = cli_probe.orca_claude_rows(self._payload(), self.default, self.NOW)

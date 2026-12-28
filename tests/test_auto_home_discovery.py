@@ -228,7 +228,7 @@ class AutoHomeDiscoveryTests(HomeDiscoveryTestCase):
             "claude": {"accounts": [{"id": "p-1", "email": "main@example.test", "managedAuthRuntime": "host", "home": str(profile)}]},
             "rateLimits": {"claude": {
                 "weekly": {"usedPercent": 57, "windowMinutes": 10080, "resetsAt": (now + 86400) * 1000},
-                "updatedAt": now * 1000, "usageMetadata": {"authProvenance": "profile:p-1"}}}}}
+                "status": "ok", "updatedAt": now * 1000, "usageMetadata": {"authProvenance": "profile:p-1"}}}}}
         signed_out = lambda home, *_, **__: {**self.failing("claude", "main", "cli_login_expired")(home), "email": "main@example.test"}
         (row,) = self.run_probes(claude=signed_out, orca=lambda *_: payload).values()
         self.assertEqual((row["limits"]["weeklyUsedPercent"], row["limits"]["stale"], row["account"]["email"]),

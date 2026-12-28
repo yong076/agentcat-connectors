@@ -218,6 +218,12 @@ def keep_last_good(row: Dict[str, Any], previous: Any, now: Optional[float] = No
         return row
     if any(row.get(k) and previous.get(k) and row[k] != previous[k] for k in ("accountID", "email")):
         return row
+    # These two are read from the home's own files, whatever the check did. A
+    # home that was reached and names nobody any more was signed out.
+    if (row.get("provider") in ("claude", "codex") and row["reason"] != "home_scan_incomplete"
+            and not (row.get("accountID") or row.get("email"))
+            and (previous.get("accountID") or previous.get("email"))):
+        return row
     now = time.time() if now is None else now
     fetched = previous.get("fetchedAt")
     if not isinstance(fetched, (int, float)) or not 0 <= now - fetched <= LAST_GOOD_MAX_AGE_SECONDS:
@@ -293,12 +299,15 @@ def orca_claude_rows(payload: Any, default_home: Path, now: Optional[float] = No
             if not isinstance(metadata, dict) or metadata.get("authProvenance") != f"profile:{account_id}":
                 continue
             updated = _number(quota.get("updatedAt"))
-            windows = _orca_claude_windows(quota)
-            if not windows or not updated or not 0 < updated / 1000 <= now + 60:
+            windows = [w for w in _orca_claude_windows(quota) if not w.get("resetsAt") or w["resetsAt"] > now]
+            if not windows or not updated or not now - LAST_GOOD_MAX_AGE_SECONDS <= updated / 1000 <= now + 60:
                 continue
             if best is None or updated / 1000 > best["fetchedAt"]:
                 # Orca's own check time: asking Orca again does not make it newer.
                 best = {"windows": windows, "fetchedAt": int(updated / 1000)}
+                if quota.get("error") or quota.get("status") != "ok":
+                    # Numbers Orca kept through its own failed check.
+                    best["lastFailure"] = {"reason": "usage_unavailable", "at": int(now)}
         fields = best or {"status": "error", "reason": "usage_unavailable"}
         rows.append(_result("claude", home, via="orca", **identity, **claude_account_details(home, default_home), **fields))
     return rows
@@ -377,6 +386,8 @@ def probe_claude_home(
         "errors": "replace",
         "env": env,
         "cwd": str(cwd) if cwd else None,
+        # No console window for a background check on Windows.
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
     }
     try:
         completed = run([executable, "-p", "/usage", "--no-session-persistence"],

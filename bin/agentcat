@@ -1778,7 +1778,9 @@ def _home_discovery_fallback(settings, previous):
         for key, (path, source) in explicit.items():
             candidate = by_path.get(key)
             if candidate is None:
-                candidate = {"path": path, "id": hashlib.sha256(key.encode()).hexdigest()[:12],
+                # The id a finished scan gives, except for a symlinked home. Not
+                # `key`: on Windows that is lowercase.
+                candidate = {"path": path, "id": hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:12],
                              "source": source, "sources": [source], "launchers": [], "exists": False,
                              "state": "tracked", "tracked": True, "excluded": False,
                              "evidence": ["scan.budget"], "identity": {},
@@ -5893,7 +5895,9 @@ def provider_instances_snapshot_with_completeness(
     borrowed = {row["id"]: row for row in rows}
     for row in probed:
         other = borrowed.get(row["id"])
-        if other is not None and strength(other) > strength(row):
+        # Only a live reading may speak for an account whose login ended here.
+        ended = row["limits"].get("reason") in ("unauthorized", "cli_login_expired")
+        if other is not None and strength(other) > strength(row) and (strength(other)[0] or not ended):
             row.update(limits=other["limits"], status="connected", tracked=True)
     probed_ids = {row["id"] for row in probed}
     rows = [row for row in rows if row.get("providerID") not in probed_providers and row["id"] not in probed_ids]
@@ -10529,7 +10533,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     # Read before the files are listed: a scan that finishes on another thread
     # after that must not vouch for a list made from the default homes only.
     _discover_provider_homes()
-    homes_scanned = _HOME_CANDIDATES_SCANNED
+    homes_scanned, homes_complete = _HOME_CANDIDATES_SCANNED, _HOME_CANDIDATES_COMPLETE
     files = codex_session_files()
     cursor = load_codex_sessions_cursor()
     home_configuration = _codex_home_configuration()
@@ -10537,8 +10541,12 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     # Until one folder scan finishes, only the default homes are known. That is
     # not a change of homes: acting on it read every session again, twice, on
     # each start of a busy machine.
-    homes_unknown = (not homes_scanned and isinstance(saved_configuration, dict)
-                     and saved_configuration.get("settings") == home_configuration["settings"])
+    homes_unknown = False
+    if isinstance(saved_configuration, dict) and saved_configuration.get("settings") == home_configuration["settings"]:
+        # A scan cut short in one part can add a home but cannot say one is gone.
+        found = {home[0] for home in home_configuration["homes"]}
+        missing = any(home[0] not in found for home in saved_configuration.get("homes") or [])
+        homes_unknown = not homes_scanned or (not homes_complete and missing)
     if homes_unknown:
         home_configuration = saved_configuration
     configuration_changed = saved_configuration != home_configuration
@@ -10548,7 +10556,7 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     roots = [root for root in codex_session_roots() if root.is_dir()]
     result["source"] = snapshot_source_label(" + ".join(f"{root}/**/*.jsonl" for root in roots))
 
-    account_changed = _prepare_home_accounts("codex", cursor)
+    account_changed = False if homes_unknown else _prepare_home_accounts("codex", cursor)
     previous_accounts = cursor.get("homeAccounts", {})
     # Cache identities by path + (size, mtime_ns). Keep groups as well so an
     # unchanged tick does not rebuild the duplicate-selection index either.
@@ -10639,7 +10647,9 @@ def codex_sessions_snapshot(force_rebuild: bool = False, reconcile: bool = False
     due = all(now - last_rebuild.get(hid, 0) >= CODEX_REBUILD_INTERVAL_SECONDS
               for hid in home_ids)
     requested = reconcile or topology_changed or bool(cursor.get("pendingReconcile"))
-    rebuild = force_rebuild or configuration_changed or (due and (requested or not cursor.get("files")))
+    # A rebuild sees only the known homes, so it waits for all of them.
+    rebuild = force_rebuild or configuration_changed or (
+        due and not homes_unknown and (requested or not cursor.get("files")))
     if rebuild:
         last_rebuild = {**last_rebuild, **{hid: now for hid in home_ids}}
         cursor["lastRebuildAt"] = last_rebuild
@@ -11937,6 +11947,8 @@ READ_MEMO_VERSION = 1
 READ_MEMO_SAVE_INTERVAL_SECONDS = 3600.0
 # Memo files this process has already loaded.
 _READ_MEMOS_LOADED: Set[str] = set()
+# Memo files with changes that wait for the next save.
+_READ_MEMOS_UNSAVED: Set[str] = set()
 
 
 def load_read_memo(path: Path, memo: Dict[str, Any], decode: Callable[[Any], Any]) -> None:
@@ -11958,15 +11970,20 @@ def load_read_memo(path: Path, memo: Dict[str, Any], decode: Callable[[Any], Any
             continue
 
 
-def save_read_memo(path: Path, files: Callable[[], Dict[str, Any]]) -> None:
+def save_read_memo(path: Path, changed: bool, files: Callable[[], Dict[str, Any]]) -> None:
     """Save at most hourly: a later process only re-reads what changed since."""
+    if changed:
+        _READ_MEMOS_UNSAVED.add(str(path))
+    if str(path) not in _READ_MEMOS_UNSAVED:
+        return
     try:
-        if time.time() - path.stat().st_mtime < READ_MEMO_SAVE_INTERVAL_SECONDS:
+        if 0 <= time.time() - path.stat().st_mtime < READ_MEMO_SAVE_INTERVAL_SECONDS:
             return
     except OSError:
         pass
     try:
         write_json_atomic(path, {"version": READ_MEMO_VERSION, "files": files()})
+        _READ_MEMOS_UNSAVED.discard(str(path))
     except OSError as exc:
         logging.debug("read memo save failed: %s", exc)
 
@@ -12737,7 +12754,8 @@ def _claude_journal_file_tokens(path: Path) -> Optional[int]:
 
 
 def _decode_claude_source_memo(value: Any) -> Tuple[int, int, int, int, int, int]:
-    if len(value) != 6 or any(type(item) is not int or item < 0 for item in value):
+    # Without a file id (FAT, some network shares) a replaced file looks the same.
+    if len(value) != 6 or any(type(item) is not int or item < 0 for item in value) or not value[0]:
         raise ValueError("bad memo entry")
     return tuple(value)
 
@@ -12775,10 +12793,10 @@ def claude_usage_by_source() -> Dict[str, Any]:
                 # desktop app is really desktop usage.
                 file_surface = "app" if (surface == "cli" and path.stem in desktop_ids) else surface
                 per_source[file_surface] += tokens
-        for key in [key for key in _CLAUDE_SOURCE_FILE_MEMO if key not in seen]:
+        # Not seen can also mean that the folder scan has not reached its home yet.
+        for key in [key for key in _CLAUDE_SOURCE_FILE_MEMO if key not in seen and not os.path.exists(key)]:
             del _CLAUDE_SOURCE_FILE_MEMO[key]
-        if _CLAUDE_SOURCE_FILE_MEMO != before:
-            save_read_memo(CLAUDE_SOURCE_MEMO_FILE, lambda: _CLAUDE_SOURCE_FILE_MEMO)
+        save_read_memo(CLAUDE_SOURCE_MEMO_FILE, _CLAUDE_SOURCE_FILE_MEMO != before, lambda: _CLAUDE_SOURCE_FILE_MEMO)
     cli_tokens = per_source["cli"]
     app_tokens = per_source["app"]
     by_surface = {k: v for k, v in {"cli": cli_tokens, "app": app_tokens}.items() if v > 0}
@@ -14230,8 +14248,7 @@ def antigravity_sqlite_usage() -> Optional[Dict[str, Any]]:
         for stale_key in [key for key in _ANTIGRAVITY_DB_MEMO if key not in seen]:
             del _ANTIGRAVITY_DB_MEMO[stale_key]
             memo_changed = True
-    if memo_changed:
-        save_read_memo(ANTIGRAVITY_MEMO_FILE, _encode_antigravity_memo)
+    save_read_memo(ANTIGRAVITY_MEMO_FILE, memo_changed, _encode_antigravity_memo)
     if events == 0:
         return None
     result["status"] = "ok"
@@ -14821,6 +14838,8 @@ $rows | ConvertTo-Json -Compress
             memory_bytes = int(item.get("WorkingSetSize") or 0)
         except (TypeError, ValueError):
             continue
+        if parent_id == os.getpid():
+            continue  # The daemon's own quota checks run each CLI for a few seconds.
         rows.append(
             {
                 "pid": pid,
@@ -14842,6 +14861,7 @@ $rows | ConvertTo-Json -Compress
 ACTIVITY_SCAN_TIMEOUT_SECONDS = 10.0
 ACTIVITY_LAST_GOOD_SECONDS = 600.0
 _ACTIVITY_LAST_GOOD: Optional[Tuple[float, Dict[str, Any]]] = None
+_ACTIVITY_LAST_GOOD_LOCK = threading.Lock()
 
 
 def current_activity_snapshot() -> Dict[str, Any]:
@@ -14852,12 +14872,15 @@ def current_activity_snapshot() -> Dict[str, Any]:
     global _ACTIVITY_LAST_GOOD
     started = _activity_monotonic()
     activity = terminal_activity_snapshot()
-    if activity.get("status") == "ok":
-        _ACTIVITY_LAST_GOOD = (started, dict(activity))
-        return activity
-    kept = _ACTIVITY_LAST_GOOD
-    if activity.get("status") == "error" and kept and 0 <= started - kept[0] <= ACTIVITY_LAST_GOOD_SECONDS:
-        return {**kept[1], "stale": True}
+    # Two threads scan. A slow one must neither replace a newer list nor miss it.
+    with _ACTIVITY_LAST_GOOD_LOCK:
+        kept = _ACTIVITY_LAST_GOOD
+        if activity.get("status") == "ok":
+            if kept is None or started >= kept[0]:
+                _ACTIVITY_LAST_GOOD = (started, copy.deepcopy(activity))
+            return activity
+        if activity.get("status") == "error" and kept and _activity_monotonic() - kept[0] <= ACTIVITY_LAST_GOOD_SECONDS:
+            return {**copy.deepcopy(kept[1]), "stale": True}
     return activity
 
 
@@ -16419,8 +16442,11 @@ def run_cli_probes() -> Dict[str, Any]:
     codex_rows: List[Dict[str, Any]] = []
     def probe_homes(provider, probe):
         seen_accounts = set()
+        # Read the flag first: it must not describe a later scan than the list.
+        _discover_provider_homes()
+        complete = _HOME_CANDIDATES_COMPLETE
         candidates = provider_home_candidates(provider)
-        if not _HOME_CANDIDATES_COMPLETE:
+        if not complete:
             # A folder scan that ran out of time is not evidence that a home is gone.
             known = {cli_probe.home_key(c["path"]) for c in candidates}
             known |= {cli_probe.home_key(p) for p in _home_path_list(_home_settings(provider), "excluded")}
@@ -16450,7 +16476,9 @@ def run_cli_probes() -> Dict[str, Any]:
     for row in codex_rows:
         key = row.get("accountID") or row.get("email") or row["homeKey"]
         current = seen.get(key)
-        if current is None or (current["status"] != "ok" and row["status"] == "ok"):
+        # An answer beats no answer: a home the scan did not reach says nothing.
+        if (current is None or (current["status"] != "ok" and row["status"] == "ok")
+                or (current.get("reason") == "home_scan_incomplete" and row.get("reason") != "home_scan_incomplete")):
             seen[key] = row
     results.extend(r for r in _keep_last_good_probe_rows(list(seen.values()), previous)
                    if r["status"] == "ok" or (r.get("email") and r.get("reason") != "home_scan_incomplete"))

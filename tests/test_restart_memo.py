@@ -2,6 +2,7 @@
 import copy
 import datetime as dt
 import json
+import os
 import sqlite3
 from contextlib import closing
 from unittest.mock import patch
@@ -20,6 +21,7 @@ class RestartMemoTests(HomeDiscoveryTestCase):
     def restart(self):
         """Forget everything a new process would not have in memory."""
         agentcat._READ_MEMOS_LOADED.clear()
+        agentcat._READ_MEMOS_UNSAVED.clear()
         agentcat._CLAUDE_SOURCE_FILE_MEMO.clear()
         agentcat._ANTIGRAVITY_DB_MEMO.clear()
         agentcat._CODEX_CURSOR_CACHE = None
@@ -83,6 +85,20 @@ class RestartMemoTests(HomeDiscoveryTestCase):
                 self.restart()
                 self.assertEqual(self.claude_total(), (7, ["one.jsonl"]))
 
+    def test_an_unfinished_folder_scan_keeps_the_other_homes_in_the_memo(self):
+        self.journal("one.jsonl", 7)
+        other = self._claude_journal(agentcat.HOME / ".claude-2", UUID_B)
+        agentcat.claude_usage_by_source()
+        self.assertIn(str(other), json.loads(agentcat.CLAUDE_SOURCE_MEMO_FILE.read_text())["files"])
+        self.restart()
+        self.journal("two.jsonl", 1)
+        os.utime(agentcat.CLAUDE_SOURCE_MEMO_FILE, (1, 1))  # due for a save
+        with patch.object(agentcat, "_scan_provider_homes", side_effect=agentcat.home_signatures.DiscoveryTimeout()):
+            agentcat.claude_usage_by_source()
+        saved = json.loads(agentcat.CLAUDE_SOURCE_MEMO_FILE.read_text())["files"]
+        self.assertIn(str(other), saved)
+        self.assertEqual(len(saved), 3)
+
     def test_the_memo_is_written_at_most_hourly(self):
         active = self.journal("active.jsonl", 1)
         self.claude_total()
@@ -91,6 +107,10 @@ class RestartMemoTests(HomeDiscoveryTestCase):
             handle.write(usage_line("a", 1))
         self.claude_total()
         self.assertEqual(agentcat.CLAUDE_SOURCE_MEMO_FILE.stat().st_mtime_ns, first)
+        # The change is not forgotten: the next due save has it, though nothing is new by then.
+        os.utime(agentcat.CLAUDE_SOURCE_MEMO_FILE, (1, 1))
+        self.claude_total()
+        self.assertEqual(json.loads(agentcat.CLAUDE_SOURCE_MEMO_FILE.read_text())["files"][str(active)][4], 2)
 
     def test_antigravity_databases_are_not_opened_again_after_a_restart(self):
         folder = agentcat.ANTIGRAVITY_CLI_DIR / "conversations"

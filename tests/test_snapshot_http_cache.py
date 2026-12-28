@@ -198,6 +198,20 @@ class SnapshotHTTPCacheTests(unittest.TestCase):
             self.assertEqual(self.get()["activity"]["status"], "ok")
             self.assertEqual(sample.call_count, 2)
 
+    def test_a_slow_failed_scan_finds_the_list_a_faster_one_stored(self):
+        clock = [100.0]
+        good = {"status": "ok", "processCount": 2, "processes": [{"pid": 1}, {"pid": 2}]}
+        def slow_failure():
+            with patch.object(agentcat, "terminal_activity_snapshot", return_value=dict(good)):
+                clock[0] = 105.0
+                agentcat.current_activity_snapshot()["processes"].clear()  # Callers edit what they get.
+            clock[0] = 110.0
+            return {"status": "error", "processCount": 0, "processes": []}
+        with patch.object(agentcat, "_activity_monotonic", side_effect=lambda: clock[0]), \
+             patch.object(agentcat, "terminal_activity_snapshot", side_effect=slow_failure):
+            kept = agentcat.current_activity_snapshot()
+        self.assertEqual((kept["status"], kept["stale"], len(kept["processes"])), ("ok", True, 2))
+
     def test_failed_scan_serves_the_last_complete_list_then_the_error(self):
         # Under load `ps` passed its limit and the reply said 0 agents while 50 ran.
         self.refresh_patch.stop()
