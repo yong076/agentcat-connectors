@@ -45,6 +45,33 @@ class AgentCatInstallTests(unittest.TestCase):
                 install.ensure_claude_hook(settings, "SessionStart")
         self.assertEqual(len(settings["hooks"]["SessionStart"]), 1)
 
+    def test_only_tool_hooks_run_in_the_background(self):
+        settings = {}
+        events = ("SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest",
+                  "Notification", "PostToolUse", "PostToolUseFailure", "SessionEnd")
+        for event in events:
+            install.ensure_claude_hook(settings, event)
+        background = {event for event in events
+                      if settings["hooks"][event][0]["hooks"][0].get("async") is True}
+        self.assertEqual(background, {"PostToolUse", "PostToolUseFailure"})
+
+    def test_existing_tool_hook_is_upgraded_without_touching_other_hooks(self):
+        command = install.agentcat_shell_command("claude-hook", "--event", "PostToolUse")
+        other = {"type": "command", "command": "my-formatter"}
+        settings = {"hooks": {"PostToolUse": [
+            {"matcher": "", "hooks": [{"type": "command", "command": command, "timeout": 5}, dict(other)]}]}}
+        for _ in range(2):
+            install.ensure_claude_hook(settings, "PostToolUse")
+        self.assertEqual(settings["hooks"]["PostToolUse"], [{"matcher": "", "hooks": [
+            {"type": "command", "command": command, "timeout": 5, "async": True}, other]}])
+
+    def test_explicit_synchronous_choice_is_kept(self):
+        command = install.agentcat_shell_command("claude-hook", "--event", "PostToolUse")
+        settings = {"hooks": {"PostToolUse": [
+            {"matcher": "", "hooks": [{"type": "command", "command": command, "async": False}]}]}}
+        install.ensure_claude_hook(settings, "PostToolUse")
+        self.assertIs(settings["hooks"]["PostToolUse"][0]["hooks"][0]["async"], False)
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

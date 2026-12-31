@@ -638,6 +638,12 @@ def toml_string(value: Path | str) -> str:
     return json.dumps(str(value))
 
 
+# These fire after every tool call and only record state, so Claude Code must not
+# wait for them. The rest stay synchronous: they fire rarely, and SessionEnd
+# could be cut off when the session exits.
+ASYNC_CLAUDE_HOOK_EVENTS = frozenset({"PostToolUse", "PostToolUseFailure"})
+
+
 def ensure_claude_hook(settings: Dict[str, Any], event_name: str) -> None:
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):
@@ -668,6 +674,9 @@ def ensure_claude_hook(settings: Dict[str, Any], event_name: str) -> None:
                 continue
             if matches:
                 found = True
+                if event_name in ASYNC_CLAUDE_HOOK_EVENTS:
+                    # Upgrades older installs; an explicit user choice stays.
+                    hook.setdefault("async", True)
             retained.append(hook)
         if not removed:
             deduplicated.append(entry)
@@ -677,18 +686,10 @@ def ensure_claude_hook(settings: Dict[str, Any], event_name: str) -> None:
     if found:
         return
 
-    entries.append(
-        {
-            "matcher": "",
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": command,
-                    "timeout": 5,
-                }
-            ],
-        }
-    )
+    hook = {"type": "command", "command": command, "timeout": 5}
+    if event_name in ASYNC_CLAUDE_HOOK_EVENTS:
+        hook["async"] = True
+    entries.append({"matcher": "", "hooks": [hook]})
 
 
 def remove_agentcat_status_line(settings: Dict[str, Any]) -> bool:

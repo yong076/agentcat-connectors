@@ -276,7 +276,7 @@ COPILOT_ACCOUNTING_STATE_VERSION = 2
 OPENCODE_ACCOUNTING_STATE_VERSION = 1
 PROJECT_DAILY_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PROJECT_COST_CLASS_KEYS = ("input", "output", "cacheRead", "cacheWrite")
-CONNECTOR_VERSION = os.environ.get("AGENTCAT_CONNECTOR_VERSION", "26.53.0")
+CONNECTOR_VERSION = os.environ.get("AGENTCAT_CONNECTOR_VERSION", "26.53.1")
 SCHEMA_VERSION = 4
 CONTRACT_VERSION = 1
 WINDOWS_TASK_NAME = "AgentCatD"
@@ -3366,7 +3366,8 @@ def init_db() -> None:
     _chmod_quiet(EVENTS_DB, 0o600)
 
 
-def store_event(provider: str, source: str, event_type: Optional[str], payload: Any) -> Dict[str, Any]:
+def store_event(provider: str, source: str, event_type: Optional[str], payload: Any,
+                started_at: Optional[float] = None) -> Dict[str, Any]:
     init_db()
     sanitized = sanitize_payload(payload)
     now = int(time.time())
@@ -3380,9 +3381,16 @@ def store_event(provider: str, source: str, event_type: Optional[str], payload: 
         sanitized.pop("_agentcat_session", None)
         session = payload.get("session_id") if isinstance(payload, dict) else None
         if isinstance(session, str) and 0 < len(session) <= 256:
+            call = None
+            if payload.get("tool_name") and event_type in ("PermissionRequest", "PostToolUse", "PostToolUseFailure"):
+                # PermissionRequest carries no tool_use_id, so match on the call
+                # itself. Only this installation-scoped opaque key is stored.
+                call = provider_instance_id("claude-tool-call", session + ":" + json.dumps(
+                    [payload.get("tool_name"), payload.get("tool_input")], sort_keys=True, default=str))
             observation = local_experience.session_observation(
                 str(event_type), payload,
-                provider_instance_id("claude-session", str(claude_config_dir()) + ":" + session), now)
+                provider_instance_id("claude-session", str(claude_config_dir()) + ":" + session), now,
+                started_at=started_at, call=call)
             if observation:
                 sanitized["_agentcat_session"] = observation
     if provider == "claude" and source == "claude-statusline" and isinstance(sanitized, dict):
@@ -21215,9 +21223,13 @@ def command_claude_statusline(args: argparse.Namespace) -> int:
 
 
 def command_claude_hook(args: argparse.Namespace) -> int:
+    # Tool hooks run in the background, so they can finish after a later event.
+    # Order by when the hook started, not by when its row was written.
+    started_at = time.time()
     payload = read_stdin_payload()
     runtime_mode = claude_runtime_mode_event(args.event, payload)
-    store_event("claude", "claude-hook", args.event, claude_hook_storage_payload(payload, runtime_mode))
+    store_event("claude", "claude-hook", args.event, claude_hook_storage_payload(payload, runtime_mode),
+                started_at=started_at)
     print("{}")
     return 0
 
