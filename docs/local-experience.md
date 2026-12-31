@@ -6,7 +6,8 @@ claim, account action, approval reply or provider request occurs.
 
 Claude hooks: SessionStart, UserPromptSubmit, PostToolUse and PostToolUseFailure report running;
 PermissionRequest and permission/idle notifications report attention needed;
-Stop and SessionEnd clear it. The event store uses installation-scoped opaque
+Stop and SessionEnd clear it. The two tool hooks are installed with `"async": true`, so Claude Code
+never waits for them; events are ordered by when each hook started. The event store uses installation-scoped opaque
 session identities. The new observation hooks persist only collector-owned state, dropping tool
 arguments/results and other incoming fields before storage. The public projection
 carries counts only. Missing follow-up

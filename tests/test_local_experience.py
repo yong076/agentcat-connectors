@@ -36,6 +36,21 @@ class SessionProjectionTests(unittest.TestCase):
         self.assertEqual((result["waiting"], result["completed"]), (1, 1))
         self.assertNotIn("first", json.dumps(result))
 
+    def test_background_tool_hook_finishing_late_does_not_replace_a_newer_state(self):
+        for event, state in (("Stop", "completed"), ("PermissionRequest", "waiting")):
+            newer = experience.session_observation(event, {}, "opaque", 103, started_at=102.4)
+            late = experience.session_observation("PostToolUse", {}, "opaque", 105, started_at=101.2)
+            self.assertEqual(experience.session_summary([newer, late], 106)[state], 1, event)
+
+    def test_tool_hook_that_started_slowly_does_not_reopen_a_finished_turn(self):
+        stop = experience.session_observation("Stop", {}, "opaque", 100, started_at=100.0)
+        slow = experience.session_observation("PostToolUse", {}, "opaque", 102, started_at=101.5)
+        self.assertEqual(experience.session_summary([stop, slow], 103)["completed"], 1)
+        prompt = experience.session_observation("UserPromptSubmit", {}, "opaque", 102, started_at=102.0)
+        self.assertEqual(experience.session_summary([stop, slow, prompt], 103)["running"], 1)
+        later = experience.session_observation("PostToolUse", {}, "opaque", 110, started_at=110.0)
+        self.assertEqual(experience.session_summary([stop, later], 111)["running"], 1)
+
     def test_only_known_notification_types_change_state(self):
         self.assertIsNone(experience.session_observation("Notification", {"message": "permission needed"}, "opaque", 100))
         self.assertEqual(experience.session_observation("Notification", {"notification_type": "permission_prompt"}, "opaque", 100)["state"], "waiting")
