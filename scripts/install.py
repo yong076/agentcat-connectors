@@ -526,7 +526,7 @@ LINUX_SYSTEMD_UNIT = "agentcatd.service"
 
 
 def linux_daemon_pattern() -> str:
-    return f"{BIN_PATH} daemon"
+    return f"{re.escape(str(BIN_PATH))} daemon"
 
 
 def linux_systemd_unit_exists() -> bool:

@@ -56,6 +56,8 @@ Advanced macOS/Linux:
 curl -fsSL https://raw.githubusercontent.com/yong076/agentcat-connectors/main/install.sh | bash
 ```
 
+On Linux, a detached daemon does not restart automatically after logout or reboot.
+
 Development from a cloned checkout:
 
 ```bash
