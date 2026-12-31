@@ -3381,10 +3381,16 @@ def store_event(provider: str, source: str, event_type: Optional[str], payload: 
         sanitized.pop("_agentcat_session", None)
         session = payload.get("session_id") if isinstance(payload, dict) else None
         if isinstance(session, str) and 0 < len(session) <= 256:
+            call = None
+            if payload.get("tool_name") and event_type in ("PermissionRequest", "PostToolUse", "PostToolUseFailure"):
+                # PermissionRequest carries no tool_use_id, so match on the call
+                # itself. Only this installation-scoped opaque key is stored.
+                call = provider_instance_id("claude-tool-call", session + ":" + json.dumps(
+                    [payload.get("tool_name"), payload.get("tool_input")], sort_keys=True, default=str))
             observation = local_experience.session_observation(
                 str(event_type), payload,
                 provider_instance_id("claude-session", str(claude_config_dir()) + ":" + session), now,
-                started_at=started_at)
+                started_at=started_at, call=call)
             if observation:
                 sanitized["_agentcat_session"] = observation
     if provider == "claude" and source == "claude-statusline" and isinstance(sanitized, dict):

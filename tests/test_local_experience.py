@@ -51,6 +51,22 @@ class SessionProjectionTests(unittest.TestCase):
         later = experience.session_observation("PostToolUse", {}, "opaque", 110, started_at=110.0)
         self.assertEqual(experience.session_summary([stop, later], 111)["running"], 1)
 
+    def test_only_the_call_that_asked_can_clear_a_fresh_permission_wait(self):
+        def tool(call, at):
+            return experience.session_observation("PostToolUse", {}, "opaque", int(at), started_at=at, call=call)
+        ask = experience.session_observation("PermissionRequest", {}, "opaque", 100, started_at=100.0, call="b")
+        remind = experience.session_observation(
+            "Notification", {"notification_type": "permission_prompt"}, "opaque", 106, started_at=106.0)
+        self.assertEqual(experience.session_summary([ask, tool("a", 102.0)], 103)["waiting"], 1)
+        self.assertEqual(experience.session_summary([ask, tool("b", 102.0)], 103)["running"], 1)
+        self.assertEqual(experience.session_summary([ask, remind, tool("a", 107.0)], 108)["waiting"], 1)
+        self.assertEqual(experience.session_summary([ask, remind, tool("b", 107.0)], 108)["running"], 1)
+
+    def test_start_time_from_before_a_clock_step_does_not_win(self):
+        stepped = experience.session_observation("PostToolUse", {}, "opaque", 100, started_at=400.0)
+        stop = experience.session_observation("Stop", {}, "opaque", 101, started_at=101.0)
+        self.assertEqual(experience.session_summary([stepped, stop], 102)["completed"], 1)
+
     def test_only_known_notification_types_change_state(self):
         self.assertIsNone(experience.session_observation("Notification", {"message": "permission needed"}, "opaque", 100))
         self.assertEqual(experience.session_observation("Notification", {"notification_type": "permission_prompt"}, "opaque", 100)["state"], "waiting")
@@ -77,3 +93,16 @@ class HookStorageTests(unittest.TestCase):
             stored = conn.execute("select payload_json from events order by id desc limit 1").fetchone()[0]
         self.assertNotIn("private", stored)
         self.assertEqual(set(json.loads(stored)), {"_agentcat_session"})
+
+    def test_permission_and_its_tool_result_share_an_opaque_call_key(self):
+        def store(event, command, at):
+            with patch.object(agentcat.time, "time", return_value=at):
+                agentcat.store_event("claude", "claude-hook", event, {
+                    "session_id": "private-session", "tool_name": "Bash",
+                    "tool_input": {"command": command}, "tool_response": "private output"}, started_at=float(at))
+                return agentcat.local_session_summary()
+        store("PermissionRequest", "private second", 1000)
+        self.assertEqual(store("PostToolUse", "private first", 1001)["waiting"], 1)
+        self.assertEqual(store("PostToolUse", "private second", 1002)["running"], 1)
+        with closing(sqlite3.connect(agentcat.EVENTS_DB)) as conn:
+            self.assertNotIn("private", json.dumps(conn.execute("select payload_json from events").fetchall()))
