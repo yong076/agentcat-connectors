@@ -60,6 +60,7 @@ from agentcat_usage_archive import (
     open_lookup_connection as open_archive_lookup_connection,
     prune_stale_epochs as prune_archive_stale_epochs,
 )
+import agentcat_usage_identity as usage_identity
 from agentcat_managed_accounts import ManagedAccounts, SAFE_ADAPTER_START_ERRORS, USAGE_FRESH_SECONDS, age_usage
 from agentcat_openrouter_managed import OpenRouterManagedAuth, OpenRouterManagedError, build_adapter as build_openrouter_managed_adapter
 
@@ -10280,6 +10281,113 @@ def codex_session_token_raw_delta(
 
 
 CODEX_SESSION_FILES_MAX = 60000
+
+
+def _claude_identity_ids(obj: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+    """The request id and the other ids a Claude line states.
+
+    A copy may state only some of them, so all are kept.
+    """
+    request = obj.get("requestId") or obj.get("request_id")
+    others = [f"{name}:{value}" for name, value in (
+        ("message", (obj.get("message") or {}).get("id")),
+        ("uuid", obj.get("uuid")),
+    ) if isinstance(value, str) and value]
+    return (request if isinstance(request, str) and request else None), others
+
+
+def usage_identity_records(provider: str, path: Path, machine: str) -> List[Dict[str, Any]]:
+    """Cross-device records for one Claude journal or Codex rollout (TRA-189).
+
+    Parses with the same functions as the local totals, so both count the same
+    usage. Returns numbers and hashes only. Read-only: no cursor is touched.
+    """
+    if provider not in ("claude", "codex"):
+        raise ValueError(f"no usage identity reader for {provider!r}")
+    records: List[Dict[str, Any]] = []
+    session: Optional[str] = None
+    model, forked = "unknown", False
+    counted = raw = None
+    divergent = False
+    inherited_tokens: Optional[int] = None
+    repeats: Dict[str, int] = {}
+    saw_total = False
+    with path.open("rb") as fh:
+        for raw_line in fh:
+            if not raw_line.endswith(b"\n"):
+                break
+            try:
+                obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            stamp = parse_timestamp(obj.get("timestamp"))
+            timestamp = stamp.isoformat() if stamp is not None else None
+            if provider == "claude":
+                rec = parse_claude_usage_line(obj)
+                if rec is None:
+                    continue
+                # Ids are global: resume and fork copy lines into a new session
+                # file, so the session must not be part of a message identity.
+                request, ids = _claude_identity_ids(obj)
+                records.append(usage_identity.make_record(
+                    provider=provider, source="claude-journal", machine=machine,
+                    session=str(obj.get("sessionId") or "").lower() or _session_identity(path),
+                    request=request, ids=ids, timestamp=timestamp, model=rec["model"],
+                    tokens={"input": rec["input"], "output": rec["output"], "cacheRead": rec["cache_read"],
+                            "cacheWrite5m": rec["cache_write_5m"], "cacheWrite1h": rec["cache_write_1h"]},
+                ))
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if obj.get("type") == "turn_context":
+                model = normalized_model_name(payload.get("model")) or model
+            elif obj.get("type") == "session_meta":
+                # The first one is this session; a fork embeds its parent's after it.
+                session = session or str(payload.get("id") or "").lower() or None
+                forked = forked or bool(payload.get("forked_from_id"))
+            elif obj.get("type") == "event_msg" and payload.get("type") == "token_count":
+                info = payload.get("info")
+                if not isinstance(info, dict):
+                    continue
+                # Same fork bookkeeping as codex_sessions_snapshot.
+                had_baseline = raw is not None
+                total_usage = _codex_usage_raw_totals(info.get("total_token_usage"))
+                last_usage = _codex_usage_raw_totals(info.get("last_token_usage"))
+                delta, counted, raw, divergent, inherited = codex_session_token_raw_delta(
+                    info, counted, raw, divergent, forked and inherited_tokens != 0)
+                if forked and inherited_tokens is None and not had_baseline and \
+                        _codex_states_counts(info.get("total_token_usage")):
+                    inherited_tokens = int(inherited["input"]) + int(inherited["output"]) if inherited else 0
+                # A baseline built only from per-turn counts says nothing about
+                # what a lost head held.
+                anchored = 2 if saw_total or last_usage is not None else 1 if had_baseline else 0
+                saw_total = saw_total or total_usage is not None
+                amounts = _codex_raw_delta_to_class_amounts(delta)
+                if amounts is None:
+                    continue
+                # Codex events carry no id. Use only what the line itself says, so
+                # a copy that lost its head builds the same identity. Without a
+                # running total, equal turns are told apart by their order.
+                meta_session = session or _session_identity(path)
+                event = None
+                if meta_session and timestamp:
+                    event = [meta_session, timestamp, total_usage, None if total_usage else last_usage]
+                    if total_usage is None:
+                        seen = json.dumps(event, sort_keys=True)
+                        repeats[seen] = repeats.get(seen, 0) + 1
+                        event.append(repeats[seen])
+                records.append(usage_identity.make_record(
+                    provider=provider, source="codex-rollout", machine=machine,
+                    session=meta_session, event=event, timestamp=timestamp,
+                    model=model if model != "unknown" else normalized_model_name(info.get("model")) or "unknown",
+                    tokens={"input": amounts["inputTokens"], "output": amounts["outputTokens"],
+                            "cacheRead": amounts["cacheReadInputTokens"]},
+                    anchored=anchored,
+                ))
+    return records
 
 
 def codex_session_files() -> List[Path]:
